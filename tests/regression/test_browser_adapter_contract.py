@@ -84,3 +84,59 @@ def test_browser_outcomes_match_native_engine_and_keep_unassessed_access_null():
     assert 'magiNominal' in browser['cashFlow'][0]
     assert 'withdrawals' in browser['cashFlow'][0]
     assert 'contributions' in browser['cashFlow'][0]
+
+
+_SAMPLE_PLANS = [
+    Path(__file__).resolve().parents[2] / "web/public/demo.json",
+    Path(__file__).resolve().parents[2] / "web/public/samples/early-retirement-bridge.json",
+    Path(__file__).resolve().parents[2] / "web/public/samples/already-retired.json",
+]
+
+
+def test_from_dict_and_from_json_match_from_config_across_sample_plans():
+    import pytest
+    from retirement_planner import RetirementPlanner, MonteCarloEngine
+
+    for plan_path in _SAMPLE_PLANS:
+        raw_json = plan_path.read_text(encoding="utf-8")
+        config = json.loads(raw_json)
+
+        from_cfg = RetirementPlanner.from_config(str(plan_path))
+        from_dict = RetirementPlanner.from_dict(config)
+        from_json = RetirementPlanner.from_json(raw_json)
+
+        for candidate in (from_dict, from_json):
+            assert candidate.input_readiness == from_cfg.input_readiness
+            assert candidate.model_warnings == from_cfg.model_warnings
+            assert candidate.stress_level == pytest.approx(from_cfg.stress_level)
+            assert candidate.config_fingerprint() == from_cfg.config_fingerprint()
+            assert candidate.project_cash_flow() == from_cfg.project_cash_flow()
+
+            mc_cfg = MonteCarloEngine(from_cfg).run(10, seed=42)
+            mc_cand = MonteCarloEngine(candidate).run(10, seed=42)
+            # Compare all deterministic & statistical fields (exclude wall-clock timestamps if any).
+            assert mc_cand["outcomes"] == mc_cfg["outcomes"]
+            assert mc_cand["success_rate"] == mc_cfg["success_rate"]
+            assert mc_cand["median_final_nw"] == mc_cfg["median_final_nw"]
+            assert mc_cand["p10_final_nw"] == mc_cfg["p10_final_nw"]
+            assert mc_cand["p90_final_nw"] == mc_cfg["p90_final_nw"]
+            assert mc_cand["median_taxes"] == mc_cfg["median_taxes"]
+            assert mc_cand["yearly_percentiles"] == mc_cfg["yearly_percentiles"]
+            assert mc_cand["run_metadata"] == mc_cfg["run_metadata"]
+            assert mc_cand["model_warnings"] == mc_cfg["model_warnings"]
+
+
+def test_from_dict_and_from_json_error_handling():
+    import pytest
+    from retirement_planner import RetirementPlanner
+
+    with pytest.raises(json.JSONDecodeError, match="Invalid JSON in config string"):
+        RetirementPlanner.from_json("{not valid json")
+
+    invalid_config = {"primary": {"name": "Broken"}}
+    with pytest.raises(ValueError) as dict_exc:
+        RetirementPlanner.from_dict(invalid_config)
+    with pytest.raises(ValueError) as json_exc:
+        RetirementPlanner.from_json(json.dumps(invalid_config))
+    assert str(dict_exc.value) == str(json_exc.value)
+

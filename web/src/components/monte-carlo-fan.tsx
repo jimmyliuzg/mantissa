@@ -12,6 +12,7 @@ interface MonteCarloFanProps {
   retirementYear?: number;
   legacyGoal?: number;
   baselinePercentiles?: McPercentilePoint[];
+  mcPending?: boolean;
 }
 
 const H = 264;
@@ -30,15 +31,17 @@ export function MonteCarloFan({
   retirementYear,
   legacyGoal,
   baselinePercentiles = [],
+  mcPending = false,
 }: MonteCarloFanProps) {
   const [wrapRef, width] = useElementWidth<HTMLDivElement>(880);
   const [cursor, setCursor] = useState<number | null>(null);
 
   if (cashFlow.length === 0) return <p class="muted">no rows</p>;
 
+  const activePercentiles = mcPending ? [] : yearlyPercentiles;
   const allValues = [
     ...cashFlow.map((r) => r.netWorth),
-    ...yearlyPercentiles.flatMap((p) => [p.p10, p.p25, p.p50, p.p75, p.p90]),
+    ...activePercentiles.flatMap((p) => [p.p10, p.p25, p.p50, p.p75, p.p90]),
     ...baselinePercentiles.map((p) => p.p50),
     ...(legacyGoal && legacyGoal > 0 ? [legacyGoal] : []),
   ];
@@ -98,7 +101,7 @@ export function MonteCarloFan({
 
   const idx = cursor;
   const cur = idx !== null ? cashFlow[idx] : undefined;
-  const curPct = idx !== null ? yearlyPercentiles[idx] : undefined;
+  const curPct = idx !== null ? activePercentiles[idx] : undefined;
   const curBase = idx !== null ? baselinePercentiles[idx] : undefined;
 
   function onPointerMove(e: PointerEvent) {
@@ -201,11 +204,11 @@ export function MonteCarloFan({
           </g>
         )}
 
-        {yearlyPercentiles.length > 0 && (
+        {!mcPending && activePercentiles.length > 0 && (
           <>
             <path d={band("p90", "p10")} class="series series--fan-outer" />
             <path d={band("p75", "p25")} class="series series--fan-inner" />
-            <path d={lineFrom(yearlyPercentiles, "p50")} class="series series--fan-median" />
+            <path d={lineFrom(activePercentiles, "p50")} class="series series--fan-median" />
           </>
         )}
 
@@ -216,7 +219,7 @@ export function MonteCarloFan({
         <path d={nwPath} class="series series--networth" fill="none" />
 
         {/* Fallback: no yearly data — single final-year p10/p90 line. */}
-        {yearlyPercentiles.length === 0 && (
+        {!mcPending && activePercentiles.length === 0 && (
           <>
             <line
               x1={xAt(cashFlow.length - 1)}
@@ -278,6 +281,8 @@ export function MonteCarloFan({
           })}
         </g>
       </svg>
+
+      {mcPending && <p class="muted small">Computing Monte Carlo range…</p>}
 
       {cur && idx !== null && (
         <ChartTooltip

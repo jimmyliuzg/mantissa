@@ -6,7 +6,7 @@ import { saveDraft } from "../lib/drafts";
 export type EngineState =
   | { kind: "idle" }
   | { kind: "loading" }
-  | { kind: "running" }
+  | { kind: "running"; partial?: RunResult; partialConfig?: unknown }
   | { kind: "ready"; result: RunResult; runId: number; runtimeMs: number }
   | { kind: "error"; message: string };
 
@@ -135,11 +135,19 @@ export function createPlanStore(
           continue;
         }
         state.value = { kind: "running" };
-        const result = await engine.run(input, {
+        const opts = {
           simulations: count,
           method: activeMethod,
           seed: activeSeed,
-        });
+        };
+        const result =
+          typeof engine.runProgressive === "function"
+            ? await engine.runProgressive(input, opts, (partial) => {
+                if (myGeneration === generation && target === requested) {
+                  state.value = { kind: "running", partial, partialConfig: input };
+                }
+              })
+            : await engine.run(input, opts);
         if (myGeneration !== generation) return;
         if (target === requested) {
           isCurrent.value = inputRevision === revision;

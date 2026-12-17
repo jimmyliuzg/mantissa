@@ -15,8 +15,9 @@ Key design decisions:
 - Taxes distinguish ordinary income, long-term capital gains, and tax-free.
 """
 from __future__ import annotations
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from datetime import datetime, date
+import json
 import math
 import warnings
 import numpy as np
@@ -31,7 +32,7 @@ from .models import (
 )
 
 from .access import AccessLedger, reaches_age
-from .config.loader import load_scenario_from_config
+from .config.loader import load_scenario_from_config, load_scenario_from_dict
 from .investment_income import distribute
 from .monetary import MonetaryPolicy
 from .outcomes import OutcomeTracker
@@ -247,9 +248,13 @@ class RetirementPlanner:
         return scenario_fingerprint(self.scenario)
 
     @classmethod
-    def from_config(cls, config_path: str) -> 'RetirementPlanner':
-        """Load planner from JSON config file."""
-        scenario, readiness, stress_level = load_scenario_from_config(config_path)
+    def _from_loaded(
+        cls,
+        scenario: Scenario,
+        readiness: Dict[str, Any],
+        stress_level: float,
+    ) -> 'RetirementPlanner':
+        """Construct a planner from a loaded ``(scenario, readiness, stress_level)`` tuple."""
         planner = cls(scenario)
         planner.input_readiness = readiness
         planner._contribution_readiness()
@@ -259,6 +264,31 @@ class RetirementPlanner:
             planner.model_warnings.append("Provisional inputs: review missing and estimated fields in input_readiness before relying on results.")
         planner.stress_level = stress_level
         return planner
+
+    @classmethod
+    def from_config(cls, config_path: str) -> 'RetirementPlanner':
+        """Load planner from JSON config file."""
+        scenario, readiness, stress_level = load_scenario_from_config(config_path)
+        return cls._from_loaded(scenario, readiness, stress_level)
+
+    @classmethod
+    def from_dict(cls, config: Dict[str, Any]) -> 'RetirementPlanner':
+        """Load planner from an in-memory configuration dictionary."""
+        scenario, readiness, stress_level = load_scenario_from_dict(config)
+        return cls._from_loaded(scenario, readiness, stress_level)
+
+    @classmethod
+    def from_json(cls, raw_json: str) -> 'RetirementPlanner':
+        """Load planner from a raw JSON configuration string."""
+        try:
+            config = json.loads(raw_json)
+        except json.JSONDecodeError as e:
+            raise json.JSONDecodeError(
+                f"Invalid JSON in config string: {e.msg}",
+                e.doc,
+                e.pos,
+            ) from e
+        return cls.from_dict(config)
 
     # ------------------------------------------------------------------
     # Equity glidepath / asset allocation

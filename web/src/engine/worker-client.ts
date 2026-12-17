@@ -9,7 +9,11 @@ export function createWorkerEngine(makeWorker: () => WorkerLike): Engine {
   let generation = 0;
   const pending = new Map<
     number,
-    { resolve: (value: unknown) => void; reject: (error: Error) => void }
+    {
+      resolve: (value: unknown) => void;
+      reject: (error: Error) => void;
+      onDeterministic?: (partial: RunResult) => void;
+    }
   >();
   function stop(message: string) {
     generation++;
@@ -24,12 +28,18 @@ export function createWorkerEngine(makeWorker: () => WorkerLike): Engine {
     kind: "bootstrap" | "run",
     config?: unknown,
     options?: RunOptions,
+    progressive?: boolean,
+    onDeterministic?: (partial: RunResult) => void,
   ): Promise<unknown> {
     if (!worker) {
       worker = makeWorker();
       worker.onmessage = ({ data }) => {
         const entry = pending.get(data.id);
         if (!entry) return;
+        if (data.kind === "deterministic") {
+          entry.onDeterministic?.(data.result as RunResult);
+          return;
+        }
         pending.delete(data.id);
         if (data.error) entry.reject(new Error(data.error));
         else entry.resolve(data.result);
@@ -42,9 +52,13 @@ export function createWorkerEngine(makeWorker: () => WorkerLike): Engine {
     const activeWorker = worker;
     const id = ++nextId;
     return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject });
+      pending.set(id, { resolve, reject, onDeterministic });
       try {
-        activeWorker.postMessage({ id, kind, config, options });
+        activeWorker.postMessage(
+          progressive
+            ? { id, kind, config, options, progressive: true }
+            : { id, kind, config, options },
+        );
       } catch (error) {
         pending.delete(id);
         reject(error instanceof Error ? error : new Error(String(error)));
@@ -71,6 +85,10 @@ export function createWorkerEngine(makeWorker: () => WorkerLike): Engine {
     async run(config, options) {
       if (!ready) throw new Error("Engine is not ready. Retry to load it.");
       return (await request("run", config, options)) as RunResult;
+    },
+    async runProgressive(config, options, onDeterministic) {
+      if (!ready) throw new Error("Engine is not ready. Retry to load it.");
+      return (await request("run", config, options, true, onDeterministic)) as RunResult;
     },
     cancel() {
       stop("Calculation stopped. Run again to continue.");

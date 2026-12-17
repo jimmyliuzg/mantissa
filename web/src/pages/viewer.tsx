@@ -221,7 +221,17 @@ export function ViewerBody({ initial }: { initial: InitialState }) {
     };
   }, [config, sims, method, seed, store]);
 
-  const result = state.kind === "ready" ? state.result : lastReady.current;
+  const result =
+    state.kind === "ready"
+      ? state.result
+      : state.kind === "running" && state.partial
+        ? state.partial
+        : lastReady.current;
+  const hasPartial = state.kind === "running" && Boolean(state.partial);
+  const activeResultConfig =
+    state.kind === "running" && state.partial
+      ? (state.partialConfig ?? config)
+      : resultConfig.current;
   const current = state.kind === "ready" && store.isCurrent.value;
   const busy = state.kind === "loading" || state.kind === "running";
   const name = String(getPath(config, "name") || "Retirement plan");
@@ -397,11 +407,13 @@ export function ViewerBody({ initial }: { initial: InitialState }) {
             <>
               {!current && (
                 <output class="result-status">
-                  {busy
-                    ? "Calculating your latest edits. Results below are from the previous completed run."
-                    : state.kind === "error"
-                      ? "Calculation failed. Results below are from the previous completed run."
-                      : "Inputs changed or calculation stopped. Run again to update these results."}
+                  {hasPartial
+                    ? "Deterministic cash flow is up to date. Monte Carlo simulations are still running…"
+                    : busy
+                      ? "Calculating your latest edits. Results below are from the previous completed run."
+                      : state.kind === "error"
+                        ? "Calculation failed. Results below are from the previous completed run."
+                        : "Inputs changed or calculation stopped. Run again to update these results."}
                 </output>
               )}
 
@@ -430,7 +442,7 @@ export function ViewerBody({ initial }: { initial: InitialState }) {
 
               <Ready
                 result={result}
-                config={resultConfig.current}
+                config={activeResultConfig}
                 store={store}
                 activeTab={activeTab}
                 name={name}
@@ -521,6 +533,7 @@ function Ready({
   onBaselineChange: (p: McPercentilePoint[]) => void;
   onRefine(path: string): void;
 }) {
+  const mcPending = Boolean(result.mcPending);
   const retirement = Number(String(getPath(config, "primary.retirement_date") ?? "").slice(0, 4));
   const retirementYear = Number.isFinite(retirement) ? retirement : undefined;
   const legacyGoal = Number(getPath(config, "legacy_goal") ?? 0);
@@ -620,7 +633,7 @@ function Ready({
   // Default: Overview tab (keeps all key outcomes, warnings, readiness, fan chart, and comparison immediately visible)
   return (
     <>
-      <KpiRow kpis={result.kpis} outcomes={result.outcomes} />
+      <KpiRow kpis={result.kpis} outcomes={result.outcomes} mcPending={mcPending} />
       <ModelWarnings warnings={result.warnings} />
 
       <section class="panel">
@@ -673,10 +686,11 @@ function Ready({
           retirementYear={retirementYear}
           legacyGoal={legacyGoal}
           baselinePercentiles={baselinePercentiles}
+          mcPending={mcPending}
         />
       </section>
 
-      <OutcomeSummary result={result} />
+      <OutcomeSummary result={result} mcPending={mcPending} />
 
       <PlanComparison
         result={result}
@@ -684,6 +698,7 @@ function Ready({
         current={current}
         sims={sims}
         seed={seed}
+        mcPending={mcPending}
         onBaselineChange={onBaselineChange}
       />
 

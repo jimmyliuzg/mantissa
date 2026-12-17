@@ -15,13 +15,18 @@ scope.onmessage = ({
   kind: "bootstrap" | "run";
   config?: unknown;
   options?: RunOptions;
+  progressive?: boolean;
 }>) => {
   queue = queue.then(async () => {
     try {
       await pyodideEngine.bootstrap();
       const result =
         data.kind === "run" && data.options
-          ? await pyodideEngine.run(data.config, data.options)
+          ? data.progressive && pyodideEngine.runProgressive
+            ? await pyodideEngine.runProgressive(data.config, data.options, (partial) => {
+                scope.postMessage({ id: data.id, kind: "deterministic", result: partial });
+              })
+            : await pyodideEngine.run(data.config, data.options)
           : undefined;
       scope.postMessage({ id: data.id, result });
     } catch (error) {

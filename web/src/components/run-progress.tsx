@@ -23,7 +23,9 @@ export function RunProgress({ state, sims }: { state: EngineState; sims: number 
           <p class="muted small">
             {state.kind === "loading"
               ? "First visit loads Pyodide + mantissa (~10 s). Subsequent runs reuse it."
-              : `${sims.toLocaleString()} market simulations · all data stays in your browser.`}{" "}
+              : state.partial
+                ? `Cash flow ready · running ${sims.toLocaleString()} simulations…`
+                : `${sims.toLocaleString()} market simulations · all data stays in your browser.`}{" "}
             <Elapsed />
           </p>
         </div>

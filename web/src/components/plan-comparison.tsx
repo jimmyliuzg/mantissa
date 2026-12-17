@@ -15,6 +15,7 @@ export function PlanComparison({
   current,
   sims,
   seed,
+  mcPending,
   onBaselineChange,
 }: {
   result: RunResult;
@@ -22,8 +23,10 @@ export function PlanComparison({
   current: boolean;
   sims: number;
   seed: number;
+  mcPending?: boolean;
   onBaselineChange?: (percentiles: McPercentilePoint[]) => void;
 }) {
+  const pending = mcPending ?? Boolean(result.mcPending);
   const [baseline, setBaseline] = useState<Baseline | null>(null);
   const rows: Array<{
     label: string;
@@ -120,14 +123,14 @@ export function PlanComparison({
               <tbody>
                 {rows.map((row) => {
                   const a = row.read(baseline.result);
-                  const b = row.read(result);
+                  const b = pending ? null : row.read(result);
                   return (
                     <tr key={row.label}>
                       <th>{row.label}</th>
                       <td class="num-col">{show(a, row.money)}</td>
-                      <td class="num-col">{show(b, row.money)}</td>
+                      <td class="num-col">{pending ? "Calculating…" : show(b, row.money)}</td>
                       <td class="num-col">
-                        {a === null || b === null
+                        {pending || a === null || b === null
                           ? "—"
                           : row.money
                             ? fmtMoney(b - a)

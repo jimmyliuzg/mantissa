@@ -166,6 +166,8 @@ export interface RunResult {
     access_assessed: boolean;
     items: Array<{ path: string; status: "provided" | "estimated" | "missing"; detail: string }>;
   };
+  /** True when deterministic results are ready while Monte Carlo is still running. */
+  mcPending?: boolean;
   /** Wall-clock runtime in milliseconds, for the UI run-status panel. */
   runtimeMs: number;
   /** When the run completed (epoch ms). */
@@ -190,4 +192,13 @@ export interface Engine {
    * Throws on invalid config or engine error.
    */
   run(config: unknown, opts: RunOptions): Promise<RunResult>;
+  /**
+   * Run deterministic cash flow first, emit partial results via `onDeterministic`,
+   * then complete Monte Carlo on the same planner instance.
+   */
+  runProgressive?(
+    config: unknown,
+    opts: RunOptions,
+    onDeterministic: (partial: RunResult) => void,
+  ): Promise<RunResult>;
 }

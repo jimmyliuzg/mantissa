@@ -45,6 +45,11 @@ def load_scenario_from_config(config_path: str) -> Tuple[Scenario, Dict[str, Any
             e.pos,
         )
 
+    return load_scenario_from_dict(config)
+
+
+def load_scenario_from_dict(config: Dict[str, Any]) -> Tuple[Scenario, Dict[str, Any], float]:
+    """Validate and parse an in-memory config dict into ``(scenario, readiness, stress_level)``."""
     validation = validate_config(config)
     validation.raise_for_errors()
 

@@ -9,7 +9,22 @@ const causeLabels: Record<string, string> = {
   funding_gap: "Combined funding gap",
 };
 
-export function OutcomeSummary({ result }: { result: RunResult }) {
+export function OutcomeSummary({
+  result,
+  mcPending,
+}: {
+  result: RunResult;
+  mcPending?: boolean;
+}) {
+  if (mcPending ?? Boolean(result.mcPending))
+    return (
+      <section class="panel" aria-label="Outcome definitions">
+        <h2>Outcome notes</h2>
+        <p class="plan-summary" data-tone="info">
+          Calculating Monte Carlo spending, access, and legacy outcomes…
+        </p>
+      </section>
+    );
   const o = result.outcomes;
   if (!o)
     return (
