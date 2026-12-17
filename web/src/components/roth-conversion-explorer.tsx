@@ -198,8 +198,10 @@ export function RothConversionExplorer({
         STRATEGY_LABELS[strategy],
       );
       const opts = { simulations: evalSims, method, seed };
-      const noConv = await engine.run(noConvConfig, opts);
-      const withConv = await engine.run(withConvConfig, opts);
+      const [noConv, withConv] = await Promise.all([
+        engine.run(noConvConfig, opts),
+        engine.run(withConvConfig, opts),
+      ]);
       setComparison({ noConv, withConv, candidateConfig: withConvConfig });
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));

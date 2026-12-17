@@ -6,8 +6,9 @@ Supports two return-generation methods:
 - "historical": replay actual historical market return sequences,
   capturing sequence-of-returns risk
 """
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from itertools import islice, cycle
+import inspect
 import math
 import random
 import secrets
@@ -15,6 +16,7 @@ import numpy as np
 
 from .engine import RetirementPlanner
 from .historical_data import HISTORICAL_YEARS, _HISTORICAL_SNP500_VALUES
+from .household import MortalityModel
 
 MAX_SAFE_SEED = 2**53 - 1
 
@@ -86,43 +88,35 @@ class MonteCarloEngine:
                 del self.planner._historical_return_override
 
     # ------------------------------------------------------------------
-    # Public entry point
+    # Sharded execution contract (prepare_run / run_chunk / aggregate_results)
     # ------------------------------------------------------------------
-    def run(
-        self,
-        num_simulations: int = 1000,
-        scenario: str = "mean",
-        return_volatility: float = 0.15,
-        method: str = "gaussian",
+    @staticmethod
+    def _validate_common_params(
+        *,
+        scenario: str,
+        return_volatility: float,
+        method: str,
+        stress_level: float,
+        stochastic: bool,
         seed: Optional[int] = None,
-        stress_level: float = 0.0,
-        stochastic: bool = False,
-    ) -> Dict:
-        """
-        Run Monte Carlo simulation and return statistics.
-
-        Args:
-            num_simulations: Number of simulations to run
-            scenario: Economic scenario (mean, optimistic, pessimistic)
-            return_volatility: Standard deviation of returns (used for gaussian)
-            method: "gaussian" for random normal returns, "historical" to
-                    replay actual S&P 500 annual return sequences
-            seed: RNG seed for reproducibility
-            stress_level: 0.0 (normal) to 1.0 (max discretionary cuts —
-                    expenses cut by min_reduction × stress_level)
-
-        Returns:
-            Dictionary with success rate, percentiles, etc.
-        """
-        if not isinstance(num_simulations, int) or isinstance(num_simulations, bool) or num_simulations < 1:
-            raise ValueError("num_simulations must be a positive integer")
+    ) -> None:
         if not isinstance(method, str) or method not in {"gaussian", "historical"}:
             raise ValueError("method must be 'gaussian' or 'historical'")
         if not isinstance(scenario, str) or scenario not in {"mean", "optimistic", "pessimistic"}:
             raise ValueError("scenario must be 'mean', 'optimistic', or 'pessimistic'")
-        if isinstance(return_volatility, bool) or not isinstance(return_volatility, (int, float)) or not math.isfinite(return_volatility) or return_volatility < 0:
+        if (
+            isinstance(return_volatility, bool)
+            or not isinstance(return_volatility, (int, float))
+            or not math.isfinite(return_volatility)
+            or return_volatility < 0
+        ):
             raise ValueError("return_volatility must be a finite non-negative number")
-        if isinstance(stress_level, bool) or not isinstance(stress_level, (int, float)) or not math.isfinite(stress_level) or not 0 <= stress_level <= 1:
+        if (
+            isinstance(stress_level, bool)
+            or not isinstance(stress_level, (int, float))
+            or not math.isfinite(stress_level)
+            or not 0 <= stress_level <= 1
+        ):
             raise ValueError("stress_level must be a finite number between 0 and 1")
         if not isinstance(stochastic, bool):
             raise ValueError("stochastic must be a boolean")
@@ -134,41 +128,258 @@ class MonteCarloEngine:
                 f"seed must be an integer between 0 and {MAX_SAFE_SEED}, or None"
             )
 
+    def _accepted_sim_kwargs(self):
+        try:
+            sig = inspect.signature(self.planner.run_single_simulation)
+        except (TypeError, ValueError):
+            return False, frozenset()
+        accepts_varkw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD
+            for p in sig.parameters.values()
+        )
+        return accepts_varkw, frozenset(sig.parameters.keys())
+
+    def prepare_run(
+        self,
+        num_simulations: int = 1000,
+        scenario: str = "mean",
+        return_volatility: float = 0.15,
+        method: str = "gaussian",
+        seed: Optional[int] = None,
+        stress_level: float = 0.0,
+        stochastic: bool = False,
+    ) -> Dict[str, Any]:
+        """Validate run parameters and pre-generate deterministic RNG draws."""
+        if (
+            not isinstance(num_simulations, int)
+            or isinstance(num_simulations, bool)
+            or num_simulations < 1
+        ):
+            raise ValueError("num_simulations must be a positive integer")
+        self._validate_common_params(
+            scenario=scenario,
+            return_volatility=return_volatility,
+            method=method,
+            stress_level=stress_level,
+            stochastic=stochastic,
+            seed=seed,
+        )
+
         # Resolve entropy once so a run with seed=None can be replayed by
-        # passing the returned effective_seed back into run().
+        # passing the returned effective_seed back into run() / prepare_run().
         effective_seed = seed if seed is not None else secrets.randbits(53)
-        results = []
-        historical_start_indices = []
         rng = np.random.default_rng(effective_seed)
         historical_rng = random.Random(effective_seed)
 
+        primary = self.planner.scenario.primary
+        spouse = self.planner.scenario.spouse
+        primary_birth_year = primary.birth_date.year
+        primary_death_year = primary_birth_year + primary.longevity_age
+        spouse_death_year = (
+            spouse.birth_date.year + spouse.longevity_age
+            if spouse is not None
+            else primary_death_year
+        )
+        num_years = max(
+            0,
+            max(primary_death_year, spouse_death_year) + 1 - self.planner.start_year,
+        )
+
+        shocks = None
+        historical_start_indices: Optional[List[int]] = None
+        death_ages: Optional[List[int]] = None
+
         if method == "historical":
             num_data_points = len(HISTORICAL_YEARS)
-            for _ in range(num_simulations):
-                # Pick a random starting year index into the historical data
-                start_idx = historical_rng.randint(0, num_data_points - 1)
-                historical_start_indices.append(start_idx)
-                # Need enough returns to cover the full simulation horizon
-                # (typically ~60 years from now to longevity age)
-                seq = self._get_return_sequence(start_idx, num_years=100)
-                result = self._run_single_simulation(
-                    scenario=scenario,
-                    method="historical",
-                    historical_returns=seq,
-                    rng=rng,
-                    stress_level=stress_level,
-                    stochastic=stochastic,
+            historical_start_indices = [
+                historical_rng.randint(0, num_data_points - 1)
+                for _ in range(num_simulations)
+            ]
+            if stochastic:
+                mm = MortalityModel()
+                primary_start_age = self.planner.start_year - primary_birth_year
+                death_ages = [
+                    mm.sample_death_age(
+                        primary_start_age,
+                        is_male=mm.primary_male,
+                        rng=rng,
+                    )
+                    for _ in range(num_simulations)
+                ]
+        else:
+            if stochastic:
+                mm = MortalityModel()
+                primary_start_age = self.planner.start_year - primary_birth_year
+                death_ages = []
+                if return_volatility > 0.0:
+                    shocks_list = []
+                    for _ in range(num_simulations):
+                        da = mm.sample_death_age(
+                            primary_start_age,
+                            is_male=mm.primary_male,
+                            rng=rng,
+                        )
+                        death_ages.append(da)
+                        years_i = max(
+                            0,
+                            primary_birth_year + da + 1 - self.planner.start_year,
+                        )
+                        shocks_list.append(rng.normal(size=(years_i, 2)))
+                    shocks = shocks_list
+                else:
+                    for _ in range(num_simulations):
+                        da = mm.sample_death_age(
+                            primary_start_age,
+                            is_male=mm.primary_male,
+                            rng=rng,
+                        )
+                        death_ages.append(da)
+            elif return_volatility > 0.0:
+                shocks = rng.normal(size=(num_simulations, num_years, 2))
+
+        return {
+            "effective_seed": effective_seed,
+            "method": method,
+            "scenario": scenario,
+            "num_simulations": num_simulations,
+            "stochastic": stochastic,
+            "return_volatility": float(return_volatility),
+            "stress_level": float(stress_level),
+            "num_years": num_years,
+            "shocks": shocks,
+            "historical_start_indices": historical_start_indices,
+            "death_ages": death_ages,
+        }
+
+    def run_chunk(
+        self,
+        count: int,
+        *,
+        scenario: str = "mean",
+        return_volatility: float = 0.15,
+        method: str = "gaussian",
+        stress_level: float = 0.0,
+        stochastic: bool = False,
+        shocks_chunk=None,
+        historical_start_indices: Optional[List[int]] = None,
+        death_ages: Optional[List[int]] = None,
+        rng=None,
+    ) -> List[Dict[str, Any]]:
+        """Execute a chunk of *count* simulations using pre-generated draws."""
+        if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+            raise ValueError("count must be a non-negative integer")
+        self._validate_common_params(
+            scenario=scenario,
+            return_volatility=return_volatility,
+            method=method,
+            stress_level=stress_level,
+            stochastic=stochastic,
+        )
+        if shocks_chunk is not None and len(shocks_chunk) < count:
+            raise ValueError("shocks_chunk length is smaller than count")
+        if historical_start_indices is not None and len(historical_start_indices) < count:
+            raise ValueError("historical_start_indices length is smaller than count")
+        if death_ages is not None and len(death_ages) < count:
+            raise ValueError("death_ages length is smaller than count")
+
+        if count == 0:
+            return []
+
+        accepts_varkw, param_names = self._accepted_sim_kwargs()
+        supports_shocks = accepts_varkw or "shocks" in param_names
+        supports_historical = accepts_varkw or "historical_returns" in param_names
+        supports_death_age = accepts_varkw or "death_age_override" in param_names
+
+        results: List[Dict[str, Any]] = []
+        if method == "historical":
+            num_data_points = len(HISTORICAL_YEARS)
+            fallback_rng = random.Random() if historical_start_indices is None else None
+            for i in range(count):
+                start_idx = (
+                    historical_start_indices[i]
+                    if historical_start_indices is not None
+                    else fallback_rng.randint(0, num_data_points - 1)
                 )
+                seq = self._get_return_sequence(start_idx, num_years=100)
+                kwargs: Dict[str, Any] = {
+                    "stress_level": stress_level,
+                    "stochastic": stochastic,
+                    "rng": rng,
+                }
+                if stochastic and death_ages is not None and supports_death_age:
+                    kwargs["death_age_override"] = death_ages[i]
+                if supports_historical:
+                    result = self.planner.run_single_simulation(
+                        scenario,
+                        return_volatility=0.0,
+                        historical_returns=seq,
+                        **kwargs,
+                    )
+                else:
+                    result = self._run_historical_simulation(
+                        seq,
+                        scenario,
+                        stress_level=stress_level,
+                        stochastic=stochastic,
+                        rng=rng,
+                    )
                 results.append(result)
         else:
-            # Gaussian method (original behavior)
-            for _ in range(num_simulations):
+            for i in range(count):
+                kwargs = {
+                    "rng": rng,
+                    "stress_level": stress_level,
+                    "stochastic": stochastic,
+                }
+                if return_volatility > 0.0 and shocks_chunk is not None and supports_shocks:
+                    kwargs["shocks"] = shocks_chunk[i]
+                if stochastic and death_ages is not None and supports_death_age:
+                    kwargs["death_age_override"] = death_ages[i]
                 result = self.planner.run_single_simulation(
-                    scenario, return_volatility, rng=rng,
-                    stress_level=stress_level,
-                    stochastic=stochastic,
+                    scenario,
+                    return_volatility,
+                    **kwargs,
                 )
                 results.append(result)
+
+        return results
+
+    def aggregate_results(
+        self,
+        results: List[Dict[str, Any]],
+        *,
+        effective_seed: int,
+        method: str,
+        scenario: str,
+        num_simulations: int,
+        stochastic: bool,
+        return_volatility: float,
+        stress_level: float,
+        historical_start_indices: Optional[List[int]] = None,
+    ) -> Dict[str, Any]:
+        """Aggregate per-simulation results into Monte Carlo summary statistics."""
+        if (
+            not isinstance(num_simulations, int)
+            or isinstance(num_simulations, bool)
+            or num_simulations < 1
+        ):
+            raise ValueError("num_simulations must be a positive integer")
+        self._validate_common_params(
+            scenario=scenario,
+            return_volatility=return_volatility,
+            method=method,
+            stress_level=stress_level,
+            stochastic=stochastic,
+        )
+        if len(results) != num_simulations:
+            raise ValueError("results length must match num_simulations")
+
+        # Normalize net_worth_by_year keys to int so JSON round-trips from
+        # Web Workers never leave string keys (e.g. "100" sorting before "46").
+        normalized_nw_by_year: List[Dict[int, float]] = [
+            {int(k): v for k, v in (r.get("net_worth_by_year") or {}).items()}
+            for r in results
+        ]
 
         # Calculate statistics
         success_count = sum(1 for r in results if r["success"])
@@ -183,13 +394,14 @@ class MonteCarloEngine:
         # can draw a fan band that widens/narrows as the projection
         # gets more uncertain. Keyed by primary_age.
         yearly_percentiles: Dict[int, Dict[str, float]] = {}
-        if any(result.get("net_worth_by_year") for result in results):
-            ages = sorted({a for r in results
-                          for a in r.get("net_worth_by_year", {})})
+        if any(nw_by_year for nw_by_year in normalized_nw_by_year):
+            ages = sorted({a for nw_by_year in normalized_nw_by_year for a in nw_by_year})
             for age in ages:
-                vals = [r["net_worth_by_year"][age]
-                        for r in results
-                        if age in r.get("net_worth_by_year", {})]
+                vals = [
+                    nw_by_year[age]
+                    for nw_by_year in normalized_nw_by_year
+                    if age in nw_by_year
+                ]
                 if not vals:
                     continue
                 vals.sort()
@@ -207,29 +419,32 @@ class MonteCarloEngine:
         # age-indexed view: at each age, what fraction of runs are dead,
         # out of money, or 3x+ the legacy goal, plus the median net worth.
         if stochastic:
-            primary_birth_year = (
-                self.planner.scenario.primary.birth_date.year)
-            ages = sorted(
-                {a for r in results for a in r.get("net_worth_by_year", {})})
+            primary_birth_year = self.planner.scenario.primary.birth_date.year
+            ages = sorted({a for nw_by_year in normalized_nw_by_year for a in nw_by_year})
             legacy_goal = self.planner.scenario.legacy_goal
             # %3x target is evaluated on each run's final outcome, so it
             # does not vary by age — compute it once, not per age.
             n_thriving = sum(
                 1 for r in results
-                if r["final_net_worth"] >= 3 * legacy_goal)
+                if r["final_net_worth"] >= 3 * legacy_goal
+            )
             distribution = []
             for a in ages:
                 year_at_age = primary_birth_year + a
                 n_dead = sum(
                     1 for r in results
-                    if r.get("death_age") is not None and r["death_age"] < a)
+                    if r.get("death_age") is not None and r["death_age"] < a
+                )
                 n_broke = sum(
                     1 for r in results
                     if r.get("out_of_savings_year") is not None
-                    and r["out_of_savings_year"] <= year_at_age)
-                nw_vals = [r["net_worth_by_year"][a]
-                           for r in results
-                           if a in r.get("net_worth_by_year", {})]
+                    and r["out_of_savings_year"] <= year_at_age
+                )
+                nw_vals = [
+                    nw_by_year[a]
+                    for nw_by_year in normalized_nw_by_year
+                    if a in nw_by_year
+                ]
                 median_nw = float(np.median(nw_vals)) if nw_vals else 0.0
                 distribution.append({
                     "age": a,
@@ -243,9 +458,12 @@ class MonteCarloEngine:
             mortality_distribution = None
 
         from .outcomes import aggregate_outcomes
-        outcomes = aggregate_outcomes(results, self.planner.start_year,
-                                      self.planner.scenario.monetary_convention.value,
-                                      self.planner.scenario.legacy_goal)
+        outcomes = aggregate_outcomes(
+            results,
+            self.planner.start_year,
+            self.planner.scenario.monetary_convention.value,
+            self.planner.scenario.legacy_goal,
+        )
         result = {
             "success_rate": success_rate,
             "outcomes": outcomes,
@@ -283,14 +501,79 @@ class MonteCarloEngine:
             stochastic=stochastic,
             return_volatility=return_volatility,
             stress_level=stress_level,
-            historical_start_indices=historical_start_indices,
+            historical_start_indices=(
+                list(historical_start_indices)
+                if historical_start_indices is not None
+                else []
+            ),
             effective_years=sorted({
                 self.planner.scenario.primary.birth_date.year + age
-                for run_result in results
-                for age in run_result.get("net_worth_by_year", {})
+                for nw_by_year in normalized_nw_by_year
+                for age in nw_by_year
             }),
         )
         return result
+
+    # ------------------------------------------------------------------
+    # Public entry point
+    # ------------------------------------------------------------------
+    def run(
+        self,
+        num_simulations: int = 1000,
+        scenario: str = "mean",
+        return_volatility: float = 0.15,
+        method: str = "gaussian",
+        seed: Optional[int] = None,
+        stress_level: float = 0.0,
+        stochastic: bool = False,
+    ) -> Dict:
+        """
+        Run Monte Carlo simulation and return statistics.
+
+        Args:
+            num_simulations: Number of simulations to run
+            scenario: Economic scenario (mean, optimistic, pessimistic)
+            return_volatility: Standard deviation of returns (used for gaussian)
+            method: "gaussian" for random normal returns, "historical" to
+                    replay actual S&P 500 annual return sequences
+            seed: RNG seed for reproducibility
+            stress_level: 0.0 (normal) to 1.0 (max discretionary cuts —
+                    expenses cut by min_reduction × stress_level)
+
+        Returns:
+            Dictionary with success rate, percentiles, etc.
+        """
+        prepared = self.prepare_run(
+            num_simulations=num_simulations,
+            scenario=scenario,
+            return_volatility=return_volatility,
+            method=method,
+            seed=seed,
+            stress_level=stress_level,
+            stochastic=stochastic,
+        )
+        results = self.run_chunk(
+            num_simulations,
+            scenario=scenario,
+            return_volatility=return_volatility,
+            method=method,
+            stress_level=stress_level,
+            stochastic=stochastic,
+            shocks_chunk=prepared["shocks"],
+            historical_start_indices=prepared["historical_start_indices"],
+            death_ages=prepared["death_ages"],
+        )
+        return self.aggregate_results(
+            results,
+            effective_seed=prepared["effective_seed"],
+            method=method,
+            scenario=scenario,
+            num_simulations=num_simulations,
+            stochastic=stochastic,
+            return_volatility=return_volatility,
+            stress_level=stress_level,
+            historical_start_indices=prepared["historical_start_indices"],
+        )
 
     def _build_run_metadata(
         self,

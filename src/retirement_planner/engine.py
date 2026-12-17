@@ -2139,6 +2139,9 @@ class RetirementPlanner:
         collect_projections: bool = False,
         stress_level: Optional[float] = None,
         stochastic: bool = False,
+        shocks=None,
+        historical_returns: Optional[List[float]] = None,
+        death_age_override: Optional[int] = None,
     ) -> Dict:
         """Run a single year-by-year projection with proper cash flow.
 
@@ -2254,7 +2257,11 @@ class RetirementPlanner:
         portfolio_peak = 0.0
         self._starting_portfolio = self._liquid_portfolio(balances)
         _hist_idx = 0
-        hist_override = getattr(self, "_historical_return_override", None)
+        hist_override = (
+            historical_returns
+            if historical_returns is not None
+            else getattr(self, "_historical_return_override", None)
+        )
 
         owner_map: Dict[str, str] = {
             aid: (acc.owner or "primary").lower()
@@ -2264,12 +2271,15 @@ class RetirementPlanner:
 
         stochastic_death_age = None
         if stochastic:
-            _mm = MortalityModel()
-            stochastic_death_age = _mm.sample_death_age(
-                self.start_year - self.scenario.primary.birth_date.year,
-                is_male=_mm.primary_male,
-                rng=rng,
-            )
+            if death_age_override is not None:
+                stochastic_death_age = int(death_age_override)
+            else:
+                _mm = MortalityModel()
+                stochastic_death_age = _mm.sample_death_age(
+                    self.start_year - self.scenario.primary.birth_date.year,
+                    is_male=_mm.primary_male,
+                    rng=rng,
+                )
 
         max_year = (
             self.scenario.primary.birth_date.year + stochastic_death_age + 1
@@ -2280,7 +2290,7 @@ class RetirementPlanner:
         rho = self.scenario.economic.equity_bond_correlation
         bond_indep_coef = math.sqrt(max(0.0, 1.0 - rho * rho))
         one_plus_inf = 1.0 + inflation_rate
-        generator = rng if rng is not None else (np.random.default_rng() if return_volatility > 0.0 else None)
+        generator = rng
 
         all_expenses = self.scenario.expenses
         medical_recurring_ids = [
@@ -2336,7 +2346,7 @@ class RetirementPlanner:
                 return uncapped if uncapped >= capped else capped
             return uncapped
 
-        for year in range(self.start_year, max_year):
+        for sim_year_idx, year in enumerate(range(self.start_year, max_year)):
             year_entry = per_year.get(year)
             if year_entry is None:
                 # Fallback only if stochastic mortality exceeds +30y precomputation
@@ -2447,7 +2457,15 @@ class RetirementPlanner:
 
             # Shared equity/bond shocks preserve common market risk across accounts.
             if return_volatility > 0.0:
-                equity_z, independent_bond_z = generator.normal(size=2)
+                if shocks is not None and sim_year_idx < len(shocks):
+                    shock_pair = shocks[sim_year_idx]
+                    sz0, sz1 = shock_pair[0], shock_pair[1]
+                    equity_z = sz0 if isinstance(sz0, np.float64) else np.float64(sz0)
+                    independent_bond_z = sz1 if isinstance(sz1, np.float64) else np.float64(sz1)
+                else:
+                    if generator is None:
+                        generator = np.random.default_rng()
+                    equity_z, independent_bond_z = generator.normal(size=2)
                 bond_z = rho * equity_z + bond_indep_coef * independent_bond_z
             else:
                 equity_z = bond_z = 0.0
@@ -3089,22 +3107,10 @@ class RetirementPlanner:
                     else ()
                 )
             else:
-                if needed > 0.0:
+                if needed > 0.0 or rmd_possible:
                     pre_balances = balances.copy()
                     pre_basis = cost_basis.basis_by_account.copy()
                     pre_access = withdrawal_engine.access.snapshot()
-                    withdrawals = withdrawal_engine.execute_withdrawals(
-                        needed,
-                        balances,
-                        year,
-                        primary_age,
-                        spouse_age,
-                        sale_date=sale_date_end,
-                        owner_map=owner_map,
-                        access_date=access_date_start,
-                    )
-                elif rmd_possible:
-                    pre_balances = pre_basis = pre_access = None
                     withdrawals = withdrawal_engine.execute_withdrawals(
                         needed,
                         balances,
@@ -3324,7 +3330,7 @@ class RetirementPlanner:
         )
         final_nw_after_estate = final_nw - total_estate_tax
         legacy_goal_adj = monetary_policy.adjust_for_inflation(self.scenario.legacy_goal, year)
-        success = final_nw_after_estate > legacy_goal_adj and out_of_savings_year is None
+        success = bool(final_nw_after_estate > legacy_goal_adj and out_of_savings_year is None)
 
         legacy_estate_tax = total_estate_tax
         estate_tax_timing = "annual_projection"

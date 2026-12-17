@@ -119,25 +119,43 @@ export function SocialSecurityExplorer({
     setEvaluated([]);
     try {
       if (!engine.isReady()) await engine.bootstrap();
-      const rows: EvaluatedStrategy[] = [];
-      for (const preset of presets) {
+      const opts = { simulations: evalSims, method, seed };
+      const tasks = presets.map((preset) => {
         let next = JSON.parse(JSON.stringify(config));
         next = setPath(next, "social_security.primary_claiming_age", preset.primaryAge);
         if (hasSpouse && preset.spouseAge !== undefined) {
           next = setPath(next, "social_security.spouse_claiming_age", preset.spouseAge);
         }
-        const res = await engine.run(next, { simulations: evalSims, method, seed });
-        rows.push({
-          ...preset,
-          config: next,
-          result: res,
-          primaryMonthly: primaryBenefit67 * ssClaimingFactor(preset.primaryAge),
-          spouseMonthly:
-            hasSpouse && preset.spouseAge !== undefined
-              ? spouseBenefit67 * ssClaimingFactor(preset.spouseAge)
-              : 0,
-        });
-        setEvaluated([...rows]);
+        return { preset, next };
+      });
+      const slots: Array<EvaluatedStrategy | undefined> = new Array(tasks.length);
+      let aborted = false;
+      try {
+        const rows = await Promise.all(
+          tasks.map(async ({ preset, next }, index) => {
+            const res = await engine.run(next, opts);
+            const row: EvaluatedStrategy = {
+              ...preset,
+              config: next,
+              result: res,
+              primaryMonthly: primaryBenefit67 * ssClaimingFactor(preset.primaryAge),
+              spouseMonthly:
+                hasSpouse && preset.spouseAge !== undefined
+                  ? spouseBenefit67 * ssClaimingFactor(preset.spouseAge)
+                  : 0,
+            };
+            if (!aborted) {
+              slots[index] = row;
+              setEvaluated(slots.filter((r): r is EvaluatedStrategy => r !== undefined));
+            }
+            return row;
+          }),
+        );
+        setEvaluated(rows);
+      } catch (err) {
+        aborted = true;
+        setEvaluated([]);
+        throw err;
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));

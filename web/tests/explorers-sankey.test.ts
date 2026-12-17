@@ -30,6 +30,8 @@ import {
   ssBreakEvenAge,
   ssClaimingFactor,
 } from "../src/components/ss-claiming-explorer";
+import { WhatIfExplorer } from "../src/components/what-if-explorer";
+import { fmtMoney } from "../src/lib/format";
 import { createPlanStore } from "../src/state/plan-store";
 
 const rows: CashFlowRow[] = [
@@ -277,5 +279,254 @@ describe("Cash-Flow Sankey, Roth Explorer, and Social Security Optimizer", () =>
     expect((store.config.value as Record<string, any>).social_security.primary_claiming_age).toBe(
       62,
     );
+  });
+
+  function createDeferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function resultWithMetrics(
+    medianFinalNetWorth: number,
+    medianLifetimeTaxes = 540_000,
+  ): RunResult {
+    return {
+      ...fakeResult,
+      kpis: {
+        ...fakeResult.kpis,
+        medianFinalNetWorth,
+        medianLifetimeTaxes,
+      },
+    };
+  }
+
+  it("dispatches What-If 5-point sweep concurrently, preserves row order under out-of-order resolution, and handles rejection", async () => {
+    const store = createPlanStore(structuredClone(baseConfig), 250, 42, "gaussian");
+    act(() => render(h(WhatIfExplorer, { store, method: "gaussian", seed: 42 }), host));
+
+    const deferreds = Array.from({ length: 5 }, () => createDeferred<RunResult>());
+    let callIdx = 0;
+    mocks.run.mockImplementation(() => deferreds[callIdx++]!.promise);
+
+    const sweepBtn = [...host.querySelectorAll("button")].find(
+      (b) => b.textContent === "Run 5-point sweep",
+    )!;
+    await act(async () => {
+      sweepBtn.click();
+      await Promise.resolve();
+    });
+
+    // All 5 runs must be in-flight concurrently before any resolves.
+    expect(mocks.run).toHaveBeenCalledTimes(5);
+
+    // Resolve out of order: 4, 1, 3, 0, 2.
+    await act(async () => {
+      for (const idx of [4, 1, 3, 0, 2]) {
+        deferreds[idx]!.resolve(resultWithMetrics((idx + 1) * 1_000_000));
+        await Promise.resolve();
+      }
+      await new Promise((r) => setTimeout(r, 0));
+    });
+
+    const tableRows = [...host.querySelectorAll("tbody tr")];
+    expect(tableRows).toHaveLength(5);
+    const expectedLabels = [
+      "4 yrs earlier",
+      "2 yrs earlier",
+      "Current plan",
+      "2 yrs later",
+      "4 yrs later",
+    ];
+    const expectedNetWorth = [1, 2, 3, 4, 5].map((i) => fmtMoney(i * 1_000_000));
+    for (let i = 0; i < 5; i++) {
+      expect(tableRows[i]!.textContent).toContain(expectedLabels[i]!);
+      expect(tableRows[i]!.textContent).toContain(expectedNetWorth[i]!);
+    }
+
+    // Rejection clears partial rows, displays error alert, and re-enables the button.
+    const failDeferreds = Array.from({ length: 5 }, () => createDeferred<RunResult>());
+    let failIdx = 0;
+    mocks.run.mockImplementation(() => failDeferreds[failIdx++]!.promise);
+    await act(async () => {
+      sweepBtn.click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      failDeferreds[0]!.resolve(resultWithMetrics(1_000_000));
+      failDeferreds[2]!.reject(new Error("What-If sweep failed"));
+      failDeferreds[1]!.resolve(resultWithMetrics(2_000_000));
+      failDeferreds[3]!.resolve(resultWithMetrics(4_000_000));
+      failDeferreds[4]!.resolve(resultWithMetrics(5_000_000));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("What-If sweep failed");
+    expect(host.querySelectorAll("tbody tr")).toHaveLength(0);
+    expect(sweepBtn.disabled).toBe(false);
+  });
+
+  it("dispatches Social Security 5-preset couple and 4-preset single matrices concurrently, preserves preset order, and handles rejection", async () => {
+    // 5-preset couple matrix
+    const coupleStore = createPlanStore(structuredClone(baseConfig), 250, 42, "gaussian");
+    act(() =>
+      render(h(SocialSecurityExplorer, { store: coupleStore, method: "gaussian", seed: 42 }), host),
+    );
+
+    const coupleDeferreds = Array.from({ length: 5 }, () => createDeferred<RunResult>());
+    let coupleIdx = 0;
+    mocks.run.mockImplementation(() => coupleDeferreds[coupleIdx++]!.promise);
+
+    const coupleBtn = [...host.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Compare 5 claiming strategies"),
+    )!;
+    await act(async () => {
+      coupleBtn.click();
+      await Promise.resolve();
+    });
+    expect(mocks.run).toHaveBeenCalledTimes(5);
+
+    await act(async () => {
+      for (const idx of [4, 0, 3, 1, 2]) {
+        coupleDeferreds[idx]!.resolve(resultWithMetrics((idx + 1) * 1_100_000));
+        await Promise.resolve();
+      }
+      await new Promise((r) => setTimeout(r, 0));
+    });
+
+    const tables = [...host.querySelectorAll("table")];
+    const strategyRows = [...tables.at(-1)!.querySelectorAll("tbody tr")];
+    expect(strategyRows).toHaveLength(5);
+    const coupleLabels = [
+      "Both early (62 / 62)",
+      "Both FRA (67 / 67)",
+      "Split: higher delays (70 / 62)",
+      "Split: FRA + delay (70 / 67)",
+      "Both delay to max (70 / 70)",
+    ];
+    for (let i = 0; i < 5; i++) {
+      expect(strategyRows[i]!.textContent).toContain(coupleLabels[i]!);
+      expect(strategyRows[i]!.textContent).toContain(fmtMoney((i + 1) * 1_100_000));
+    }
+
+    // Rejection cleans up strategy table and shows error alert
+    const failDeferreds = Array.from({ length: 5 }, () => createDeferred<RunResult>());
+    let failIdx = 0;
+    mocks.run.mockImplementation(() => failDeferreds[failIdx++]!.promise);
+    await act(async () => {
+      coupleBtn.click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      failDeferreds[1]!.reject(new Error("SS matrix failed"));
+      for (const idx of [0, 2, 3, 4]) {
+        failDeferreds[idx]!.resolve(resultWithMetrics(1_000_000));
+      }
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("SS matrix failed");
+    expect(host.querySelectorAll("table")).toHaveLength(1);
+    expect(coupleBtn.disabled).toBe(false);
+
+    // 4-preset single matrix
+    vi.clearAllMocks();
+    const singleConfig = { ...structuredClone(baseConfig), spouse: null };
+    const singleStore = createPlanStore(singleConfig, 250, 42, "gaussian");
+    act(() =>
+      render(h(SocialSecurityExplorer, { store: singleStore, method: "gaussian", seed: 42 }), host),
+    );
+
+    const singleDeferreds = Array.from({ length: 4 }, () => createDeferred<RunResult>());
+    let singleIdx = 0;
+    mocks.run.mockImplementation(() => singleDeferreds[singleIdx++]!.promise);
+
+    const singleBtn = [...host.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Compare 4 claiming strategies"),
+    )!;
+    await act(async () => {
+      singleBtn.click();
+      await Promise.resolve();
+    });
+    expect(mocks.run).toHaveBeenCalledTimes(4);
+
+    await act(async () => {
+      for (const idx of [3, 1, 2, 0]) {
+        singleDeferreds[idx]!.resolve(resultWithMetrics((idx + 1) * 1_000_000));
+        await Promise.resolve();
+      }
+      await new Promise((r) => setTimeout(r, 0));
+    });
+
+    const singleTables = [...host.querySelectorAll("table")];
+    const singleRows = [...singleTables.at(-1)!.querySelectorAll("tbody tr")];
+    expect(singleRows).toHaveLength(4);
+    const singleLabels = [
+      "Claim early (62)",
+      "Claim at Medicare (65)",
+      "Full Retirement Age (67)",
+      "Maximum delayed (70)",
+    ];
+    for (let i = 0; i < 4; i++) {
+      expect(singleRows[i]!.textContent).toContain(singleLabels[i]!);
+      expect(singleRows[i]!.textContent).toContain(fmtMoney((i + 1) * 1_000_000));
+    }
+  });
+
+  it("dispatches Roth conversion comparison concurrently, keeps column order when ladder resolves first, and handles rejection", async () => {
+    const store = createPlanStore(structuredClone(baseConfig), 250, 42, "gaussian");
+    act(() =>
+      render(h(RothConversionExplorer, { store, rows, method: "gaussian", seed: 42 }), host),
+    );
+
+    const deferreds = [createDeferred<RunResult>(), createDeferred<RunResult>()];
+    let callIdx = 0;
+    mocks.run.mockImplementation(() => deferreds[callIdx++]!.promise);
+
+    const runBtn = [...host.querySelectorAll("button")].find(
+      (b) => b.textContent === "Compare with no conversions",
+    )!;
+    await act(async () => {
+      runBtn.click();
+      await Promise.resolve();
+    });
+    expect(mocks.run).toHaveBeenCalledTimes(2);
+
+    // Resolve Proposed ladder (index 1) BEFORE No conversions (index 0).
+    await act(async () => {
+      deferreds[1]!.resolve(resultWithMetrics(3_300_000, 320_000));
+      await Promise.resolve();
+      deferreds[0]!.resolve(resultWithMetrics(2_500_000, 540_000));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+
+    const tableRows = [...host.querySelectorAll("tbody tr")];
+    const taxRow = tableRows.find((r) => r.textContent?.includes("Median lifetime taxes"))!;
+    const taxCells = [...taxRow.querySelectorAll("td")];
+    expect(taxCells[0]!.textContent).toBe(fmtMoney(540_000));
+    expect(taxCells[1]!.textContent).toBe(fmtMoney(320_000));
+
+    const nwRow = tableRows.find((r) => r.textContent?.includes("Median final net worth"))!;
+    const nwCells = [...nwRow.querySelectorAll("td")];
+    expect(nwCells[0]!.textContent).toBe(fmtMoney(2_500_000));
+    expect(nwCells[1]!.textContent).toBe(fmtMoney(3_300_000));
+
+    // Rejection surfaces error alert and re-enables button
+    const failDeferreds = [createDeferred<RunResult>(), createDeferred<RunResult>()];
+    let failIdx = 0;
+    mocks.run.mockImplementation(() => failDeferreds[failIdx++]!.promise);
+    await act(async () => {
+      runBtn.click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      failDeferreds[1]!.reject(new Error("Roth comparison failed"));
+      failDeferreds[0]!.resolve(resultWithMetrics(2_500_000, 540_000));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Roth comparison failed");
+    expect(runBtn.disabled).toBe(false);
   });
 });

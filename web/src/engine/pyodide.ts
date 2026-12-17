@@ -462,3 +462,410 @@ _full_json
     };
   },
 };
+
+export interface McPrepareResult {
+  effectiveSeed: number;
+  method: RunOptions["method"];
+  scenario: string;
+  numSimulations: number;
+  stochastic: boolean;
+  returnVolatility: number;
+  stressLevel: number;
+  shocks: number[][][] | null;
+  historicalStartIndices: number[] | null;
+  deathAges: number[] | null;
+  cashFlow: RunResult["cashFlow"];
+  warnings: Warning[];
+  inputReadiness: RunResult["inputReadiness"];
+  plannerWarnings?: string[];
+  projectWarnings?: string[];
+}
+
+export interface McChunkSpec {
+  count: number;
+  scenario: string;
+  returnVolatility: number;
+  method: RunOptions["method"];
+  stressLevel: number;
+  stochastic: boolean;
+  shocksChunk: number[][][] | null;
+  historicalStartIndices: number[] | null;
+  deathAges: number[] | null;
+}
+
+export interface McAggregateSpec {
+  results: unknown[];
+  effectiveSeed: number;
+  method: RunOptions["method"];
+  scenario: string;
+  numSimulations: number;
+  stochastic: boolean;
+  returnVolatility: number;
+  stressLevel: number;
+  historicalStartIndices: number[] | null;
+  cashFlow: RunResult["cashFlow"];
+  inputReadiness: RunResult["inputReadiness"];
+  plannerWarnings?: string[];
+  projectWarnings?: string[];
+  warnings?: Warning[];
+  startedAt?: number;
+}
+
+const PYTHON_SHARED_HELPERS = `
+import json
+from retirement_planner import RetirementPlanner, MonteCarloEngine
+
+def _pool_get_planner(config_json):
+    if globals().get("_cached_planner_json") != config_json or globals().get("_cached_planner") is None:
+        globals()["_cached_planner"] = RetirementPlanner.from_json(config_json)
+        globals()["_cached_planner_json"] = config_json
+    return globals()["_cached_planner"]
+
+def _pool_bucket_balances(balances, acct_tax):
+    buckets = {"preTax": 0.0, "roth": 0.0, "taxable": 0.0, "taxExempt": 0.0, "other": 0.0}
+    if not isinstance(balances, dict):
+        return buckets
+    for aid, val in balances.items():
+        t = str(acct_tax.get(aid, "other")).lower()
+        amt = float(val or 0.0)
+        if t in ("pre_tax", "pre-tax", "deferred"):
+            buckets["preTax"] += amt
+        elif t in ("roth", "tax_free", "tax-free"):
+            buckets["roth"] += amt
+        elif t in ("taxable",):
+            buckets["taxable"] += amt
+        elif t in ("tax_exempt", "tax-exempt", "exempt"):
+            buckets["taxExempt"] += amt
+        else:
+            buckets["other"] += amt
+    return buckets
+
+def _pool_sum_or_float(value):
+    if isinstance(value, dict):
+        return float(sum(float(v or 0.0) for v in value.values()))
+    return float(value or 0.0)
+
+def _pool_num_dict(value):
+    if not isinstance(value, dict):
+        return {}
+    return {str(k): float(v or 0.0) for k, v in value.items() if float(v or 0.0) != 0.0}
+
+def _pool_format_cash_flow(planner, project):
+    acct_tax = {a.id: getattr(a, "tax_treatment", "other") for a in planner.scenario.accounts}
+    return [
+        {
+            "year": r.get("year"),
+            "primaryAge": r.get("primary_age"),
+            "spouseAge": r.get("spouse_age"),
+            "income": r.get("income", 0.0),
+            "expenses": r.get("expenses", 0.0),
+            "plannedExpenses": r.get("planned_expenses", 0.0),
+            "spendingCut": r.get("spending_cut", 0.0),
+            "investmentIncome": r.get("investment_income", 0.0),
+            "fundingShortfall": r["funding_shortfall"],
+            "fundingShortfallCauses": r["funding_shortfall_causes"],
+            "adjustedSpendingMet": r["adjusted_spending_met"],
+            "plannedSpendingMet": r["planned_spending_met"],
+            "accountAccessMet": r["account_access_met"],
+            "taxes": r.get("taxes", 0.0),
+            "netWorth": r.get("net_worth", 0.0),
+            "netCashFlow": r.get("net_cash_flow", 0.0),
+            "accessibleSpendingBalance": r.get("accessible_spending_balance", 0.0),
+            "restrictedSpendingBalance": r.get("restricted_spending_balance"),
+            "accessShortfall": r.get("access_shortfall", 0.0),
+            "balancesByTreatment": _pool_bucket_balances(r.get("account_balances"), acct_tax),
+            "withdrawalsByTreatment": _pool_bucket_balances(r.get("withdrawals_by_account"), acct_tax),
+            "contributionsByTreatment": _pool_bucket_balances(r.get("contributions"), acct_tax),
+            "totalAssets": float(r.get("total_assets", 0.0) or 0.0),
+            "totalLiabilities": float(r.get("total_liabilities", 0.0) or 0.0),
+            "withdrawals": _pool_sum_or_float(r.get("withdrawals")),
+            "contributions": _pool_sum_or_float(r.get("contributions")),
+            "incomeBySource": _pool_num_dict(r.get("income_by_source")),
+            "expensesByCategory": _pool_num_dict(r.get("expenses_by_category")),
+            "magiNominal": float(r.get("magi_nominal", 0.0) or 0.0),
+            "ordinaryIncomeNominal": float(r.get("ordinary_income_nominal", 0.0) or 0.0),
+            "qualifiedDividendsNominal": float(r.get("qualified_dividends_nominal", 0.0) or 0.0),
+            "capitalGainsNominal": float(r.get("capital_gains_nominal", 0.0) or 0.0),
+            "acaSubsidy": float(r.get("aca_subsidy", 0.0) or 0.0),
+            "filingStatus": str(r.get("filing_status", "")),
+            "estateTax": float(r.get("estate_tax", 0.0) or 0.0),
+            "netWorthAfterEstate": r.get("net_worth_after_estate"),
+        }
+        for r in project
+    ]
+`;
+
+const prepareDeterministicCode = `
+${PYTHON_SHARED_HELPERS}
+try:
+    _planner = _pool_get_planner(MANTISSA_CONFIG_JSON)
+    _project = _planner.project_cash_flow()
+    _prep_cash_flow = _pool_format_cash_flow(_planner, _project)
+    _prep_planner_warnings = list(_planner.model_warnings)
+    _prep_project_warnings = [message for row in _project for message in row.get("model_warnings", [])]
+    _prep_det_warnings = [
+        {"year": None, "category": "model", "message": message, "severity": "warning"}
+        for message in dict.fromkeys(_prep_planner_warnings + _prep_project_warnings)
+    ]
+    _prep_config_json = MANTISSA_CONFIG_JSON
+    _partial = {
+        "mcPending": True,
+        "kpis": {
+            "successRate": 0.0,
+            "provisional": _planner.input_readiness["provisional"],
+            "accessAssessed": bool(_planner.input_readiness["access_assessed"]),
+            "medianFinalNetWorth": 0.0,
+            "p10FinalNetWorth": 0.0,
+            "p90FinalNetWorth": 0.0,
+            "medianLifetimeTaxes": 0.0,
+            "outOfSavingsRate": 0.0,
+            "numSimulations": 0,
+        },
+        "cashFlow": _prep_cash_flow,
+        "mc": {
+            "percentiles": [],
+            "method": str(MANTISSA_METHOD),
+            "yearlyPercentiles": [],
+        },
+        "inputReadiness": _planner.input_readiness,
+        "warnings": _prep_det_warnings,
+    }
+    _partial_json = json.dumps(_partial)
+except Exception:
+    for _k in ("_prep_cash_flow", "_prep_planner_warnings", "_prep_project_warnings", "_prep_det_warnings", "_prep_config_json", "_project", "_partial"):
+        globals().pop(_k, None)
+    raise
+_partial_json
+`;
+
+const prepareCode = `
+${PYTHON_SHARED_HELPERS}
+try:
+    _planner = _pool_get_planner(MANTISSA_CONFIG_JSON)
+    if globals().get("_prep_config_json") == MANTISSA_CONFIG_JSON and "_prep_cash_flow" in globals():
+        _cash_flow = _prep_cash_flow
+        _planner_warnings = _prep_planner_warnings
+        _project_warnings = _prep_project_warnings
+        _det_warnings = _prep_det_warnings
+    else:
+        _project = _planner.project_cash_flow()
+        _cash_flow = _pool_format_cash_flow(_planner, _project)
+        _planner_warnings = list(_planner.model_warnings)
+        _project_warnings = [message for row in _project for message in row.get("model_warnings", [])]
+        _det_warnings = [
+            {"year": None, "category": "model", "message": message, "severity": "warning"}
+            for message in dict.fromkeys(_planner_warnings + _project_warnings)
+        ]
+
+    _prepared = MonteCarloEngine(_planner).prepare_run(
+        num_simulations=int(MANTISSA_SIMS),
+        method=str(MANTISSA_METHOD),
+        seed=int(MANTISSA_SEED),
+    )
+    _raw_shocks = _prepared.get("shocks")
+    if _raw_shocks is None:
+        _shocks_json = None
+    elif isinstance(_raw_shocks, list):
+        _shocks_json = [s.tolist() if hasattr(s, "tolist") else s for s in _raw_shocks]
+    else:
+        _shocks_json = _raw_shocks.tolist()
+
+    _payload = {
+        "effectiveSeed": int(_prepared["effective_seed"]),
+        "method": str(_prepared["method"]),
+        "scenario": str(_prepared["scenario"]),
+        "numSimulations": int(_prepared["num_simulations"]),
+        "stochastic": bool(_prepared["stochastic"]),
+        "returnVolatility": float(_prepared["return_volatility"]),
+        "stressLevel": float(_prepared["stress_level"]),
+        "shocks": _shocks_json,
+        "historicalStartIndices": _prepared.get("historical_start_indices"),
+        "deathAges": _prepared.get("death_ages"),
+        "cashFlow": _cash_flow,
+        "warnings": _det_warnings,
+        "inputReadiness": _planner.input_readiness,
+        "plannerWarnings": _planner_warnings,
+        "projectWarnings": _project_warnings,
+    }
+    _prepare_json = json.dumps(_payload)
+finally:
+    for _k in (
+        "_prep_cash_flow", "_prep_planner_warnings", "_prep_project_warnings",
+        "_prep_det_warnings", "_prep_config_json", "_project", "_partial",
+        "_cash_flow", "_planner_warnings", "_project_warnings", "_det_warnings",
+        "_prepared", "_raw_shocks", "_shocks_json", "_payload",
+    ):
+        globals().pop(_k, None)
+_prepare_json
+`;
+
+const chunkCode = `
+${PYTHON_SHARED_HELPERS}
+try:
+    _planner = _pool_get_planner(MANTISSA_CONFIG_JSON)
+    _spec = json.loads(MANTISSA_CHUNK_JSON)
+    _chunk_results = MonteCarloEngine(_planner).run_chunk(
+        int(_spec["count"]),
+        scenario=str(_spec["scenario"]),
+        return_volatility=float(_spec["returnVolatility"]),
+        method=str(_spec["method"]),
+        stress_level=float(_spec["stressLevel"]),
+        stochastic=bool(_spec["stochastic"]),
+        shocks_chunk=_spec.get("shocksChunk"),
+        historical_start_indices=_spec.get("historicalStartIndices"),
+        death_ages=_spec.get("deathAges"),
+    )
+    _chunk_json = json.dumps(_chunk_results)
+finally:
+    for _k in ("_spec", "_chunk_results"):
+        globals().pop(_k, None)
+_chunk_json
+`;
+
+const aggregateCode = `
+${PYTHON_SHARED_HELPERS}
+try:
+    _planner = _pool_get_planner(MANTISSA_CONFIG_JSON)
+    _agg = json.loads(MANTISSA_AGGREGATE_JSON)
+    _mc = MonteCarloEngine(_planner).aggregate_results(
+        _agg["results"],
+        effective_seed=int(_agg["effectiveSeed"]),
+        method=str(_agg["method"]),
+        scenario=str(_agg["scenario"]),
+        num_simulations=int(_agg["numSimulations"]),
+        stochastic=bool(_agg["stochastic"]),
+        return_volatility=float(_agg["returnVolatility"]),
+        stress_level=float(_agg["stressLevel"]),
+        historical_start_indices=_agg.get("historicalStartIndices"),
+    )
+
+    def _agg_norm_pctile(mc_data, p):
+        return {"percentile": p, "value": mc_data.get(f"p{p}_final_nw", 0.0)}
+
+    _input_readiness = _agg.get("inputReadiness") or _planner.input_readiness
+    _planner_warnings = _agg.get("plannerWarnings")
+    if _planner_warnings is None:
+        _planner_warnings = _planner.model_warnings
+    _project_warnings = _agg.get("projectWarnings")
+    if _project_warnings is None:
+        _project_warnings = [
+            w.get("message", "")
+            for w in (_agg.get("warnings") or [])
+            if isinstance(w, dict) and w.get("message")
+        ]
+
+    _result = {
+        "runMetadata": _mc.get("run_metadata"),
+        "outcomes": _mc["outcomes"],
+        "kpis": {
+            "successRate": _mc.get("success_rate", 0.0),
+            "provisional": _input_readiness["provisional"],
+            "accessAssessed": _mc["outcomes"]["denominators"]["account_access"] > 0,
+            "spendingCutFrequency": _mc["spending_cut_frequency"],
+            "medianYearsWithSpendingCuts": _mc["median_years_with_spending_cuts"],
+            "maximumSpendingCutFraction": _mc["maximum_spending_cut_fraction"],
+            **(
+                {
+                    "accessFailureRate": _mc["access_failure_rate"],
+                    "portfolioDepletionRate": _mc["portfolio_depletion_rate"],
+                }
+                if "access_failure_rate" in _mc
+                and _input_readiness["access_assessed"]
+                and _mc.get("withdrawal_access_policy") != "unrestricted"
+                else {}
+            ),
+            "medianFinalNetWorth": _mc.get("median_final_nw", 0.0),
+            "p10FinalNetWorth": _mc.get("p10_final_nw", 0.0),
+            "p90FinalNetWorth": _mc.get("p90_final_nw", 0.0),
+            "medianLifetimeTaxes": _mc.get("median_taxes", 0.0),
+            "outOfSavingsRate": _mc.get("out_of_savings_rate", 0.0),
+            "numSimulations": _mc.get("num_simulations", 0),
+        },
+        "cashFlow": _agg["cashFlow"],
+        "mc": {
+            "percentiles": [_agg_norm_pctile(_mc, p) for p in (10, 25, 50, 75, 90)],
+            "method": _mc.get("method", "gaussian"),
+            "yearlyPercentiles": [
+                {
+                    "age": int(age),
+                    "p10": pct["p10"],
+                    "p25": pct["p25"],
+                    "p50": pct["p50"],
+                    "p75": pct["p75"],
+                    "p90": pct["p90"],
+                }
+                for age, pct in sorted(
+                    (_mc.get("yearly_percentiles") or {}).items(),
+                    key=lambda kv: int(kv[0]),
+                )
+            ],
+        },
+        "inputReadiness": _input_readiness,
+        "warnings": [
+            {"year": None, "category": "model", "message": message, "severity": "warning"}
+            for message in dict.fromkeys(
+                list(_planner_warnings) + list(_mc.get("model_warnings", [])) + list(_project_warnings)
+            )
+        ],
+    }
+    _agg_json = json.dumps(_result)
+finally:
+    for _k in ("_agg", "_mc", "_input_readiness", "_planner_warnings", "_project_warnings", "_result"):
+        globals().pop(_k, None)
+_agg_json
+`;
+
+export const pyodidePool = {
+  async prepare(
+    config: unknown,
+    opts: RunOptions,
+    progressive = false,
+    onDeterministic?: (partial: RunResult) => void,
+  ): Promise<McPrepareResult> {
+    if (!pyodide) throw new Error("engine not bootstrapped; call bootstrap() first");
+    const t0 = performance.now();
+
+    pyodide.globals.set("MANTISSA_CONFIG_JSON", JSON.stringify(config));
+    pyodide.globals.set("MANTISSA_SIMS", opts.simulations);
+    pyodide.globals.set("MANTISSA_METHOD", opts.method);
+    pyodide.globals.set("MANTISSA_SEED", opts.seed);
+
+    if (progressive && onDeterministic) {
+      const partialJson = (await pyodide.runPythonAsync(prepareDeterministicCode)) as string;
+      const parsedPartial = JSON.parse(partialJson) as ParsedRunPayload;
+      onDeterministic({
+        ...parsedPartial,
+        runtimeMs: Math.round(performance.now() - t0),
+        generatedAt: Date.now(),
+      });
+    }
+
+    const prepareJson = (await pyodide.runPythonAsync(prepareCode)) as string;
+    return JSON.parse(prepareJson) as McPrepareResult;
+  },
+
+  async runChunk(config: unknown, chunkSpec: McChunkSpec): Promise<unknown[]> {
+    if (!pyodide) throw new Error("engine not bootstrapped; call bootstrap() first");
+    pyodide.globals.set("MANTISSA_CONFIG_JSON", JSON.stringify(config));
+    pyodide.globals.set("MANTISSA_CHUNK_JSON", JSON.stringify(chunkSpec));
+    const chunkJson = (await pyodide.runPythonAsync(chunkCode)) as string;
+    return JSON.parse(chunkJson) as unknown[];
+  },
+
+  async aggregate(config: unknown, aggSpec: McAggregateSpec): Promise<RunResult> {
+    if (!pyodide) throw new Error("engine not bootstrapped; call bootstrap() first");
+    const t0 = performance.now();
+    pyodide.globals.set("MANTISSA_CONFIG_JSON", JSON.stringify(config));
+    pyodide.globals.set("MANTISSA_AGGREGATE_JSON", JSON.stringify(aggSpec));
+    const aggJson = (await pyodide.runPythonAsync(aggregateCode)) as string;
+    const parsed = JSON.parse(aggJson) as ParsedRunPayload;
+    return {
+      ...parsed,
+      runtimeMs:
+        typeof aggSpec.startedAt === "number"
+          ? Math.max(0, Math.round(Date.now() - aggSpec.startedAt))
+          : Math.round(performance.now() - t0),
+      generatedAt: Date.now(),
+    };
+  },
+};

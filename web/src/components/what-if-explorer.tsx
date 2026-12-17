@@ -166,21 +166,39 @@ export function WhatIfExplorer({
       if (!engine.isReady()) await engine.bootstrap();
       const baseConfig = store.config.value;
       const spec = SWEEP_SPECS[dimension];
-      const rows: SweepRow[] = [];
-      for (const pt of spec.points) {
-        const variant = buildVariantConfig(baseConfig, dimension, pt.param);
-        const res = await engine.run(variant, {
-          simulations: sweepSims,
-          method,
-          seed,
-        });
-        rows.push({
-          label: pt.label,
-          isBaseline: Boolean(pt.isBaseline),
-          config: variant,
-          result: res,
-        });
-        setSweepRows([...rows]);
+      const opts = {
+        simulations: sweepSims,
+        method,
+        seed,
+      };
+      const tasks = spec.points.map((pt) => ({
+        pt,
+        variant: buildVariantConfig(baseConfig, dimension, pt.param),
+      }));
+      const slots: Array<SweepRow | undefined> = new Array(tasks.length);
+      let aborted = false;
+      try {
+        const rows = await Promise.all(
+          tasks.map(async ({ pt, variant }, index) => {
+            const res = await engine.run(variant, opts);
+            const row: SweepRow = {
+              label: pt.label,
+              isBaseline: Boolean(pt.isBaseline),
+              config: variant,
+              result: res,
+            };
+            if (!aborted) {
+              slots[index] = row;
+              setSweepRows(slots.filter((r): r is SweepRow => r !== undefined));
+            }
+            return row;
+          }),
+        );
+        setSweepRows(rows);
+      } catch (err) {
+        aborted = true;
+        setSweepRows([]);
+        throw err;
       }
     } catch (e) {
       setSweepError(e instanceof Error ? e.message : String(e));
