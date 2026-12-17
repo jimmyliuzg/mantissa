@@ -7,7 +7,7 @@ from enum import Enum
 from typing import Dict, List, Optional, Tuple
 
 from ..access import AccessLedger, reaches_age
-from ..contributions import ContributionPolicy
+from ..contributions import ContributionPolicy, _NormalizedPolicyDict
 from ..models import Account
 from ..rules import RuleRegistry
 
@@ -139,6 +139,53 @@ class WithdrawalEngine:
         self.employer_hsa_contributions = {}
         self.last_contribution_deductions = {}
         self.last_contribution_warnings = []
+        self._eligible_contrib = sorted(
+            (a for a in accounts.values() if a.contribution_priority > 0),
+            key=lambda a: a.contribution_priority,
+        )
+        self._pretax_accounts = [
+            (aid, a) for aid, a in accounts.items() if a.tax_treatment == "pre_tax"
+        ]
+        self._liquid_taxable = [
+            (aid, a)
+            for aid, a in accounts.items()
+            if a.liquid
+            and a.tax_treatment == "taxable"
+            and a.account_type not in {"hsa", "real_estate", "vehicle", "529"}
+        ]
+        self._liquid_pretax = [
+            (aid, a)
+            for aid, a in accounts.items()
+            if a.liquid
+            and a.tax_treatment == "pre_tax"
+            and a.account_type not in {"real_estate", "vehicle", "529"}
+        ]
+        self._liquid_hsa = [
+            (aid, a)
+            for aid, a in accounts.items()
+            if a.liquid and a.account_type == "hsa"
+        ]
+        self._liquid_roth = [
+            (aid, a)
+            for aid, a in accounts.items()
+            if a.liquid
+            and a.tax_treatment == "roth"
+            and a.account_type not in {"real_estate", "vehicle", "529"}
+        ]
+        dest = next(
+            (aid for aid, a in accounts.items() if a.tax_treatment == "taxable" and a.liquid),
+            None,
+        )
+        if dest is None:
+            dest = next(
+                (aid for aid, a in accounts.items() if a.account_type == "checking" and a.liquid),
+                None,
+            )
+        self._rmd_reinvest_dest = dest
+        self._age_cache: Dict[tuple, bool] = {}
+        self._policy_cache: Dict[tuple, ContributionPolicy] = {}
+        self._cached_policy_obj = None
+        self._cached_rules_obj = None
 
     @property
     def withdrawals(self) -> List[WithdrawalResult]:
@@ -194,41 +241,30 @@ class WithdrawalEngine:
         self.sale_date = access_date or sale_date or date(year, 1, 1)
 
         # Step 1: Force RMDs from pre-tax accounts (age 73+)
-        remaining = self._withdraw_rmds(
-            balances, primary_age, spouse_age, remaining, owner_map
-        )
+        if self._pretax_accounts and (primary_age >= 70 or spouse_age >= 70):
+            remaining = self._withdraw_rmds(
+                balances, primary_age, spouse_age, remaining, owner_map
+            )
 
         # Step 2: Taxable brokerage
-        remaining = self._withdraw_from_category(
-            balances,
-            remaining,
-            category_filter=lambda a: a.tax_treatment == "taxable" and a.account_type != "hsa",
-            tax_treatment="capital_gains",
-            sale_date=sale_date,
-        )
-
-        # Step 3: Pre-tax (401k, traditional IRA)
-        remaining = self._withdraw_from_category(
-            balances,
-            remaining,
-            category_filter=lambda a: a.tax_treatment == "pre_tax",
-            tax_treatment="ordinary",
-        )
-
-        remaining = self._withdraw_from_category(
-            balances,
-            remaining,
-            category_filter=lambda a: a.account_type == "hsa",
-            tax_treatment="ordinary",
-        )
-
-        # Step 4: Roth (last resort)
-        remaining = self._withdraw_from_category(
-            balances,
-            remaining,
-            category_filter=lambda a: a.tax_treatment == "roth",
-            tax_treatment="tax_free",
-        )
+        if remaining > 0.0:
+            remaining = self._withdraw_bucket(
+                balances, remaining, self._liquid_taxable, "capital_gains"
+            )
+            # Step 3: Pre-tax (401k, traditional IRA) + HSA
+            if remaining > 0.0:
+                remaining = self._withdraw_bucket(
+                    balances, remaining, self._liquid_pretax, "ordinary"
+                )
+                if remaining > 0.0:
+                    remaining = self._withdraw_bucket(
+                        balances, remaining, self._liquid_hsa, "ordinary"
+                    )
+                    # Step 4: Roth (last resort)
+                    if remaining > 0.0:
+                        remaining = self._withdraw_bucket(
+                            balances, remaining, self._liquid_roth, "tax_free"
+                        )
 
         return self._withdrawals
 
@@ -242,9 +278,7 @@ class WithdrawalEngine:
     ) -> float:
         """Force RMDs from all pre-tax accounts, return remaining shortfall."""
         groups: Dict[tuple, List[Tuple[str, float]]] = {}
-        for account_id, account in self.accounts.items():
-            if account.tax_treatment != "pre_tax":
-                continue
+        for account_id, account in self._pretax_accounts:
             balance = balances.get(account_id, 0.0)
             if balance <= 0:
                 continue
@@ -309,23 +343,7 @@ class WithdrawalEngine:
 
         surplus = max(0.0, total_capped - original_need)
         if surplus > 0:
-            destination = next(
-                (
-                    aid
-                    for aid, account in self.accounts.items()
-                    if account.tax_treatment == "taxable" and account.liquid
-                ),
-                None,
-            )
-            if destination is None:
-                destination = next(
-                    (
-                        aid
-                        for aid, account in self.accounts.items()
-                        if account.account_type == "checking" and account.liquid
-                    ),
-                    None,
-                )
+            destination = self._rmd_reinvest_dest
             if destination is not None:
                 balances[destination] = balances.get(destination, 0.0) + surplus
                 self.cost_basis.set_basis(
@@ -350,11 +368,15 @@ class WithdrawalEngine:
     def _old_enough(self, account, age):
         owner = self._owner(account)
         birth = self.birth_dates.get(owner)
-        return (
-            reaches_age(birth, age, self.sale_date)
-            if birth
-            else self.owner_ages.get(owner, 0) >= age
-        )
+        if birth:
+            key = (owner, age, self.sale_date)
+            res = self._age_cache.get(key)
+            if res is not None:
+                return res
+            res = reaches_age(birth, age, self.sale_date)
+            self._age_cache[key] = res
+            return res
+        return self.owner_ages.get(owner, 0) >= age
 
     def available(self, account, balance):
         if not account.liquid or account.account_type in {"real_estate", "vehicle", "529"}:
@@ -383,6 +405,62 @@ class WithdrawalEngine:
                     self.access.available_principal(owner, self.rmd_year, old) / self.nominal_factor,
                 )
         return 0.0
+
+    def _withdraw_bucket(
+        self,
+        balances: Dict[str, float],
+        remaining: float,
+        bucket: List[Tuple[str, Account]],
+        tax_treatment: str,
+    ) -> float:
+        """Withdraw from a pre-filtered bucket of liquid accounts until remaining is 0."""
+        if remaining <= 0.0 or not bucket:
+            return remaining
+        cb = self.cost_basis
+        wds = self._withdrawals
+        for account_id, account in bucket:
+            if remaining <= 0.0:
+                break
+            balance = balances.get(account_id, 0.0)
+            if balance <= 0.0:
+                continue
+
+            avail = self.available(account, balance)
+            withdraw = remaining if remaining < avail else avail
+            if withdraw <= 0.0:
+                continue
+
+            capital_gain = 0.0
+            taxable_amount = 0.0
+            if tax_treatment == "capital_gains":
+                basis_used = cb.debit_basis(
+                    account_id, cb.get_basis(account_id) * withdraw / balance
+                )
+                capital_gain = (
+                    0.0
+                    if account.account_type in {"checking", "cash", "savings", "money_market"}
+                    else withdraw - basis_used
+                )
+                taxable_amount = capital_gain
+            elif tax_treatment == "ordinary":
+                taxable_amount = withdraw
+
+            if account.tax_treatment == "roth" and account.account_type == "roth_ira":
+                self.access.consume(self._owner(account), withdraw * self.nominal_factor)
+            balances[account_id] = balance - withdraw
+            remaining = max(0.0, remaining - withdraw)
+
+            wds.append(
+                WithdrawalResult(
+                    account_id=account_id,
+                    account_type=account.account_type,
+                    amount=withdraw,
+                    tax_treatment=tax_treatment,
+                    taxable_amount=taxable_amount,
+                    capital_gain=capital_gain,
+                )
+            )
+        return remaining
 
     def _withdraw_from_category(
         self,
@@ -444,6 +522,33 @@ class WithdrawalEngine:
             )
         return remaining
 
+    def _get_contribution_policy(self) -> ContributionPolicy:
+        if isinstance(self.contribution_policy, _NormalizedPolicyDict):
+            if (
+                self._cached_policy_obj is not self.contribution_policy
+                or self._cached_rules_obj is not self.rules
+            ):
+                self._policy_cache.clear()
+                self._cached_policy_obj = self.contribution_policy
+                self._cached_rules_obj = self.rules
+            cp_key = (self.contribution_filing_status, self.contribution_inflation)
+            service = self._policy_cache.get(cp_key)
+            if service is None:
+                service = ContributionPolicy(
+                    self.contribution_policy,
+                    self.contribution_filing_status,
+                    self.rules,
+                    self.contribution_inflation,
+                )
+                self._policy_cache[cp_key] = service
+            return service
+        return ContributionPolicy(
+            self.contribution_policy,
+            self.contribution_filing_status,
+            self.rules,
+            self.contribution_inflation,
+        )
+
     def contribute(
         self,
         balances: Dict[str, float],
@@ -456,31 +561,22 @@ class WithdrawalEngine:
         magi_nominal: Optional[float] = None,
     ) -> Dict[str, float]:
         """Allocate employee cash under user caps and owner/year legal limits."""
-        contributions = {}
         self.last_contribution_deductions = {}
         self.last_contribution_warnings = []
-        if available_savings <= 0:
-            return contributions
+        if available_savings <= 0.0 or not self._eligible_contrib:
+            return {}
+        contributions = {}
         if monetary_factor <= 0:
             raise ValueError("monetary_factor must be positive")
         policy_year = year if year is not None else self.access_start_year
-        service = ContributionPolicy(
-            self.contribution_policy,
-            self.contribution_filing_status,
-            self.rules,
-            self.contribution_inflation,
-        )
+        service = self._get_contribution_policy()
         compensation = {
             owner: max(0.0, value * monetary_factor)
             for owner, value in (wages_by_owner or {}).items()
         }
         remaining = available_savings
         owner_deferrals, ira_consumed, ira_consumed_by_type, hsa_consumed = {}, {}, {}, {}
-        eligible = sorted(
-            (a for a in self.accounts.values() if a.contribution_priority > 0),
-            key=lambda a: a.contribution_priority,
-        )
-        for account in eligible:
+        for account in self._eligible_contrib:
             if remaining <= 0:
                 break
             if (

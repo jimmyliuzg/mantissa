@@ -146,7 +146,7 @@ def simulate_rsu_value(
 # ---------------------------------------------------------------------------
 # 3c: Dynamic contribution limits
 # ---------------------------------------------------------------------------
-@dataclass
+@dataclass(frozen=True)
 class ContributionLimits:
     """IRS contribution limits by year, with catch-up provisions."""
     year: int

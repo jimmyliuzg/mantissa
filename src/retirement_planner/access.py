@@ -3,7 +3,6 @@
 SEPP, separation-from-service and other exceptions are not inferred.
 """
 from calendar import monthrange
-from copy import deepcopy
 from datetime import date
 
 
@@ -31,10 +30,17 @@ class AccessLedger:
             cohorts.sort(key=lambda c: c["year"])
 
     def snapshot(self):
-        return deepcopy((self.contributions, self.conversions, self.first_year))
+        return (
+            self.contributions.copy(),
+            {k: [c.copy() for c in v] for k, v in self.conversions.items()} if self.conversions else {},
+            self.first_year.copy(),
+        )
 
     def restore(self, snapshot):
-        self.contributions, self.conversions, self.first_year = deepcopy(snapshot)
+        contribs, convs, first_yr = snapshot
+        self.contributions = contribs.copy()
+        self.conversions = {k: [c.copy() for c in v] for k, v in convs.items()} if convs else {}
+        self.first_year = first_yr.copy()
 
     def add_contribution(self, owner, amount, year):
         self.contributions[owner] = self.contributions.get(owner, 0.0) + amount

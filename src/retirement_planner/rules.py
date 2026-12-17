@@ -367,8 +367,9 @@ class RuleRegistry:
     def contributions_for_year(self, year: int, fallback_inflation: float = 0.025):
         from .sim_integration import ContributionLimits
         cache_key = (year, fallback_inflation)
-        if cache_key in self._contribution_cache:
-            return copy.deepcopy(self._contribution_cache[cache_key])
+        cached = self._contribution_cache.get(cache_key)
+        if cached is not None:
+            return cached
         contribution_years = available_pack_years("contributions")
         base_year = max((y for y in contribution_years if y <= year), default=min(contribution_years))
         growth = self._policy.get("contribution_growth_rate", fallback_inflation)
@@ -402,7 +403,7 @@ class RuleRegistry:
                 provenance_fields[key] = {"status": "user", "base_year": change["start_year"], "source": change.get("id", "user policy")}
         limits = ContributionLimits(year=year, **values)
         self._contribution_cache[cache_key] = limits
-        return copy.deepcopy(limits)
+        return limits
 
     def describe_year(self, year: int, fallback_inflation: float = 0.025, policy_scenario: str = "user") -> dict[str, Any]:
         law = self.law_for_year(year, policy_scenario, fallback_inflation)

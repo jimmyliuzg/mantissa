@@ -32,8 +32,11 @@ from .models import (
 
 from .access import AccessLedger, reaches_age
 from .config.loader import load_scenario_from_config
+from .investment_income import distribute
 from .monetary import MonetaryPolicy
+from .outcomes import OutcomeTracker
 from .fixes import process_housing_event, process_roth_conversions, apply_medical_inflation
+from .spending import realize_spending
 from .tax_lots import calculate_121_exclusion
 from .projection.services import make_year_context, make_state
 from .projection.tax_eval import EngineTaxEvaluator
@@ -130,6 +133,24 @@ _ESTATE_EXEMPTION_MFJ = 27_220_000      # $27.22M combined (2024)
 
 
 # ---------------------------------------------------------------------------
+# Fast tuple-bracket helper (bit-for-bit identical to tax_law.bracket_tax)
+# ---------------------------------------------------------------------------
+def _bracket_tax_tuples(
+    taxable_income: float, brackets: Tuple[Tuple[float, float], ...]
+) -> float:
+    if taxable_income <= 0.0:
+        return 0.0
+    tax = 0.0
+    prev = 0.0
+    for upper, rate in brackets:
+        if taxable_income <= upper:
+            return tax + (taxable_income - prev) * rate
+        tax += (upper - prev) * rate
+        prev = upper
+    return tax
+
+
+# ---------------------------------------------------------------------------
 # Main engine
 # ---------------------------------------------------------------------------
 class RetirementPlanner:
@@ -189,6 +210,8 @@ class RetirementPlanner:
         # stress).  CLI --stress and the `stress` command set it.
         self.input_readiness = {"provisional": False, "access_assessed": True, "items": []}
         self.stress_level = 0.0
+        self._rules_for_tax_registry = self.rules
+        self._tax_registry = self.rules
         self._contribution_readiness()
 
     def _contribution_readiness(self):
@@ -1020,6 +1043,102 @@ class RetirementPlanner:
     # ------------------------------------------------------------------
     # Taxes  — uses TaxLawRegistry for versioned, year-aware brackets
     # ------------------------------------------------------------------
+    def _get_tax_bundle(
+        self, year: int, status: FilingStatus, inflation_rate: float
+    ):
+        if getattr(self, "_rules_for_tax_registry", None) is not self.rules:
+            self._tax_registry = self.rules
+            self._rules_for_tax_registry = self.rules
+        elif not hasattr(self, "_tax_registry"):
+            self._tax_registry = self.rules
+            self._rules_for_tax_registry = self.rules
+        registry = self._tax_registry
+        eff_inf = inflation_rate if inflation_rate > 0 else 0.025
+        state_code = str(getattr(self.scenario, "state", "CA")).upper()
+
+        cache = getattr(self, "_tax_bundle_cache", None)
+        if cache is None or getattr(self, "_tax_bundle_registry", None) is not registry:
+            cache = self._tax_bundle_cache = {}
+            self._tax_bundle_registry = registry
+
+        key = (year, status, eff_inf, state_code)
+        bundle = cache.get(key)
+        if bundle is not None:
+            return bundle
+
+        law = registry.law_for_year(year, fallback_inflation=eff_inf)
+        fed_list = law.federal_brackets.get(status, ())
+        fed_b = tuple((b.upper, b.rate) for b in fed_list)
+        cg_b = tuple((b.upper, b.rate) for b in law.ltcg_brackets.get(status, ()))
+        ca_raw = law.ca_brackets_by_status.get(status, law.ca_brackets)
+        ca_b = tuple((b.upper, b.rate) for b in ca_raw)
+        salt_cap = law.salt_cap if law.salt_cap is not None else float("inf")
+        salt_start = law.salt_phaseout_start
+        floor = law.salt_floor
+        if status == FilingStatus.MFS:
+            salt_cap /= 2
+            floor /= 2
+            if salt_start is not None:
+                salt_start /= 2
+        top_threshold = (
+            fed_list[-2].upper
+            if len(fed_list) >= 2
+            else (fed_list[-1].upper if fed_list else float("inf"))
+        )
+        std_ded = law.standard_deduction.get(status, 29_200)
+        ca_std_ded = law.ca_standard_deduction.get(status, 0.0)
+        ca_phase_start = law.ca_itemized_phaseout_start.get(status, float("inf"))
+        amt_ex = law.amt_exemption.get(status, 0.0)
+        amt_phase = law.amt_phaseout_start.get(status, 0.0)
+        amt_split = law.amt_26_limit / (2.0 if status == FilingStatus.MFS else 1.0)
+        amt_rate = law.amt_rate
+        amt_phase_rate = law.amt_phaseout_rate
+        niit_thresh = law.niit_thresholds.get(status, 200_000)
+        niit_rate = law.niit_rate
+        ctc_phase = (
+            law.child_tax_credit_phaseout_mfj
+            if status in (FilingStatus.MFJ, FilingStatus.QSS)
+            else law.child_tax_credit_phaseout_single
+        )
+        payroll_thresh = (
+            250_000
+            if status == FilingStatus.MFJ
+            else 125_000
+            if status == FilingStatus.MFS
+            else 200_000
+        )
+        bundle = (
+            fed_b,
+            cg_b,
+            ca_b,
+            salt_cap,
+            salt_start,
+            floor,
+            top_threshold,
+            std_ded,
+            ca_std_ded,
+            ca_phase_start,
+            amt_ex,
+            amt_phase,
+            amt_split,
+            amt_rate,
+            amt_phase_rate,
+            niit_thresh,
+            niit_rate,
+            ctc_phase,
+            payroll_thresh,
+            law.charitable_deduction_floor_pct,
+            law.itemized_reduction_rate,
+            law.social_security_wage_base,
+            law.child_tax_credit,
+            state_code,
+            eff_inf,
+        )
+        if len(cache) > 256:
+            cache.clear()
+        cache[key] = bundle
+        return bundle
+
     def calculate_taxes(
         self,
         year: int,
@@ -1049,69 +1168,138 @@ class RetirementPlanner:
         Now includes: NIIT, AMT, SALT cap, QCD, child tax credit,
         and itemized vs standard deduction optimization.
         """
-        from .tax_law import TaxLawRegistry, FilingStatus, bracket_tax
-
-        # Get versioned tax law for this year
-        if not hasattr(self, '_tax_registry'):
-            self._tax_registry = self.rules
-        law = self._tax_registry.law_for_year(
-            year,
-            fallback_inflation=inflation_rate if inflation_rate > 0 else 0.025,
-        )
-
-        # Determine filing status
-        if filing_status is not None:
-            status = filing_status
-        else:
-            status = FilingStatus.MFJ
+        status = filing_status if filing_status is not None else FilingStatus.MFJ
+        (
+            fed_b,
+            cg_b,
+            ca_b,
+            salt_cap,
+            salt_start,
+            floor,
+            top_threshold,
+            std_ded,
+            ca_std_ded,
+            ca_phase_start,
+            amt_ex,
+            amt_phase,
+            amt_split,
+            amt_rate,
+            amt_phase_rate,
+            niit_thresh,
+            niit_rate,
+            ctc_phase,
+            payroll_thresh,
+            char_floor_pct,
+            item_red_rate,
+            ss_wage_base,
+            ctc_amt,
+            state_code,
+            eff_inf,
+        ) = self._get_tax_bundle(year, status, inflation_rate)
 
         # Only an actual QCD is excluded. Charitable intent alone cannot create one.
         ordinary_for_tax = max(0.0, income.ordinary - qcd_amount)
-        capital_gains = max(0.0, income.capital_gains) + income.qualified_dividends
-        if income.capital_gains < 0:
-            ordinary_for_tax = max(0.0, ordinary_for_tax + max(income.capital_gains, -1500 if status == FilingStatus.MFS else -3000))
+        inc_cg = income.capital_gains
+        capital_gains = (inc_cg if inc_cg > 0.0 else 0.0) + income.qualified_dividends
+        if inc_cg < 0.0:
+            cap_loss_limit = -1500.0 if status == FilingStatus.MFS else -3000.0
+            ordinary_for_tax = max(0.0, ordinary_for_tax + (inc_cg if inc_cg > cap_loss_limit else cap_loss_limit))
         magi = ordinary_for_tax + capital_gains
-        salt_cap = law.salt_cap if law.salt_cap is not None else float('inf')
-        salt_start = law.salt_phaseout_start
-        floor = law.salt_floor
-        if status == FilingStatus.MFS:
-            salt_cap /= 2
-            floor /= 2
-            if salt_start is not None:
-                salt_start /= 2
-        if salt_start is not None:
-            salt_cap = max(floor, salt_cap - .30 * max(0.0, magi - salt_start))
-        salt_deduction = min(max(0.0, salt_paid), salt_cap)
-        charitable = min(max(0.0, charitable_deductions), max(0.0, magi * charitable_limit_pct))
-        charitable = max(0.0, charitable - law.charitable_deduction_floor_pct * magi)
+
+        if salt_start is not None and magi > salt_start:
+            eff_salt_cap = max(floor, salt_cap - 0.30 * (magi - salt_start))
+        else:
+            eff_salt_cap = salt_cap
+        salt_deduction = min(max(0.0, salt_paid), eff_salt_cap)
+
+        if charitable_deductions > 0.0:
+            charitable = min(charitable_deductions, max(0.0, magi * charitable_limit_pct))
+            charitable = max(0.0, charitable - char_floor_pct * magi)
+        else:
+            charitable = 0.0
+
         itemized = salt_deduction + charitable + mortgage_interest
-        top_threshold = law.federal_brackets[status][-2].upper
-        itemized -= law.itemized_reduction_rate * min(itemized, max(0.0, magi - top_threshold))
-        deduction = max(law.standard_deduction.get(status, 29_200), itemized)
+        if item_red_rate > 0.0 and itemized > 0.0 and magi > top_threshold:
+            itemized -= item_red_rate * min(itemized, magi - top_threshold)
+        deduction = std_ded if std_ded >= itemized else itemized
+
         # A deduction remaining after ordinary income also shelters preferential gains.
-        ordinary_after_deduction = max(0.0, ordinary_for_tax - deduction)
-        gain_after_deduction = max(0.0, capital_gains - max(0.0, deduction - ordinary_for_tax))
-        federal_ordinary = bracket_tax(ordinary_after_deduction, law.federal_brackets.get(status, []))
-        cg_brackets = law.ltcg_brackets.get(status, [])
-        ltcg_tax = bracket_tax(ordinary_after_deduction + gain_after_deduction, cg_brackets) - bracket_tax(ordinary_after_deduction, cg_brackets)
+        ordinary_after_deduction = ordinary_for_tax - deduction
+        if ordinary_after_deduction < 0.0:
+            gain_after_deduction = max(0.0, capital_gains - (-ordinary_after_deduction))
+            ordinary_after_deduction = 0.0
+        else:
+            gain_after_deduction = capital_gains
+
+        federal_ordinary = _bracket_tax_tuples(ordinary_after_deduction, fed_b)
+        if gain_after_deduction > 0.0:
+            ltcg_tax = (
+                _bracket_tax_tuples(ordinary_after_deduction + gain_after_deduction, cg_b)
+                - _bracket_tax_tuples(ordinary_after_deduction, cg_b)
+            )
+        else:
+            ltcg_tax = 0.0
         regular_tax = federal_ordinary + ltcg_tax
-        from .tax_law import calculate_niit, calculate_amt, calculate_child_tax_credit
-        # SALT and the standard deduction are AMT addbacks; qualified mortgage/gifts remain deductible.
-        amt = calculate_amt(regular_tax, max(0.0, ordinary_for_tax - charitable - mortgage_interest), max(0.0, capital_gains - max(0.0, charitable + mortgage_interest - ordinary_for_tax)), law, status)
-        federal_tax = max(0.0, regular_tax + amt - calculate_child_tax_credit(num_children, magi, law, status))
-        federal_tax += calculate_niit(max(0.0, income.capital_gains + income.qualified_dividends + income.investment_ordinary), magi, law, status)
-        state_code = str(getattr(self.scenario, "state", "CA")).upper()
-        state_tax = 0.0
+
+        # AMT (SALT and the standard deduction are AMT addbacks; qualified mortgage/gifts remain deductible).
+        amt_ord = max(0.0, ordinary_for_tax - charitable - mortgage_interest)
+        amt_gain = max(0.0, capital_gains - max(0.0, charitable + mortgage_interest - ordinary_for_tax))
+        amti = amt_ord + amt_gain
+        ex = amt_ex
+        if amti > amt_phase:
+            ex = max(0.0, amt_ex - (amti - amt_phase) * amt_phase_rate)
+        amt_base = max(0.0, amti - ex)
+        cg_base = min(amt_gain, amt_base)
+        amt_base -= cg_base
+        if amt_base <= amt_split:
+            tmt = amt_base * amt_rate
+        else:
+            tmt = amt_split * amt_rate + (amt_base - amt_split) * 0.28
+        if cg_base > 0.0:
+            tmt += (
+                _bracket_tax_tuples(amt_base + cg_base, cg_b)
+                - _bracket_tax_tuples(amt_base, cg_b)
+            )
+        amt = tmt - regular_tax if tmt > regular_tax else 0.0
+
+        # Child Tax Credit
+        if num_children > 0:
+            credit = num_children * ctc_amt
+            if magi > ctc_phase:
+                credit = max(0.0, credit - ((magi - ctc_phase) // 1_000 + 1) * 50)
+        else:
+            credit = 0.0
+
+        federal_tax = regular_tax + amt - credit
+        if federal_tax < 0.0:
+            federal_tax = 0.0
+
+        # NIIT
+        if magi > niit_thresh:
+            inv_inc = inc_cg + income.qualified_dividends + income.investment_ordinary
+            if inv_inc > 0.0:
+                excess = magi - niit_thresh
+                federal_tax += (inv_inc if inv_inc < excess else excess) * niit_rate
+
+        # State tax
         if state_code == "CA":
             ca_total = max(0.0, ordinary_for_tax + capital_gains + ca_income_adjustment)
-            ca_gifts = min(max(0.0, charitable_deductions), .5 * ca_total)
-            ca_itemized = ca_property_tax + ca_gifts + (mortgage_interest if ca_mortgage_interest is None else ca_mortgage_interest)
-            ca_start = law.ca_itemized_phaseout_start.get(status, float('inf'))
-            ca_itemized -= min(.8 * ca_itemized, .06 * max(0.0, magi - ca_start))
-            ca_deduction = max(law.ca_standard_deduction.get(status, 0.0), ca_itemized)
-            ca_taxable = max(0.0, ca_total - ca_deduction)
-            state_tax = bracket_tax(ca_taxable, law.ca_brackets_by_status.get(status, law.ca_brackets))
-            state_tax += .01 * max(0.0, ca_taxable - 1_000_000)
+            ca_gifts = min(max(0.0, charitable_deductions), 0.5 * ca_total)
+            ca_itemized = (
+                ca_property_tax
+                + ca_gifts
+                + (mortgage_interest if ca_mortgage_interest is None else ca_mortgage_interest)
+            )
+            if magi > ca_phase_start and ca_itemized > 0.0:
+                ca_itemized -= min(0.8 * ca_itemized, 0.06 * (magi - ca_phase_start))
+            ca_deduction = ca_std_ded if ca_std_ded >= ca_itemized else ca_itemized
+            ca_taxable = ca_total - ca_deduction
+            if ca_taxable > 0.0:
+                state_tax = _bracket_tax_tuples(ca_taxable, ca_b)
+                if ca_taxable > 1_000_000.0:
+                    state_tax += 0.01 * (ca_taxable - 1_000_000.0)
+            else:
+                state_tax = 0.0
         else:
             state_tax = calculate_other_state_tax(
                 state_code,
@@ -1119,14 +1307,20 @@ class RetirementPlanner:
                 capital_gains,
                 status,
                 year,
-                inflation_rate=inflation_rate if inflation_rate > 0 else 0.025,
+                inflation_rate=eff_inf,
             )
+
         payroll_tax = 0.0
         if wages_by_owner:
-            wages = [max(0.0, amount) for amount in wages_by_owner.values()]
-            payroll_tax = sum(.062 * min(amount, law.social_security_wage_base) + .0145 * amount for amount in wages)
-            threshold = 250_000 if status == FilingStatus.MFJ else 125_000 if status == FilingStatus.MFS else 200_000
-            payroll_tax += .009 * max(0.0, sum(wages) - threshold)
+            total_wages = 0.0
+            for amount in wages_by_owner.values():
+                if amount > 0.0:
+                    total_wages += amount
+                    ss_w = amount if amount < ss_wage_base else ss_wage_base
+                    payroll_tax += 0.062 * ss_w + 0.0145 * amount
+            if total_wages > payroll_thresh:
+                payroll_tax += 0.009 * (total_wages - payroll_thresh)
+
         return federal_tax + state_tax + payroll_tax
 
     # ------------------------------------------------------------------
@@ -1615,8 +1809,297 @@ class RetirementPlanner:
             return base_spending
 
     # ------------------------------------------------------------------
-    # Monte Carlo single simulation  — REWRITE: withdrawals, contributions,
-    # RMDs, proper tax handling
+    # Year-invariant precomputation cache for run_single_simulation
+    # ------------------------------------------------------------------
+    def _build_year_state_guard(self, rates: Dict[str, float]) -> tuple:
+        sc = self.scenario
+        p = sc.primary
+        sp = sc.spouse
+        eco = sc.economic
+        ss = sc.social_security
+        gp = sc.glidepath
+        return (
+            self.start_year,
+            sc.state,
+            sc.monetary_convention,
+            sc.survivor_expense_ratio,
+            (p.birth_date, p.retirement_date, p.longevity_age, p.name, p.coverage_type),
+            None if sp is None else (sp.birth_date, sp.retirement_date, sp.longevity_age, sp.name, sp.coverage_type),
+            tuple(d.birth_date for d in sc.dependents),
+            (
+                rates["general_inflation"],
+                rates["ss_cola"],
+                rates["medical_inflation"],
+                rates["housing_appreciation"],
+                rates["equity_real_return"],
+                rates["bond_real_return"],
+                eco.bond_return_volatility,
+                eco.equity_bond_correlation,
+            ),
+            (
+                ss.primary_benefit_at_67,
+                ss.primary_claiming_age,
+                ss.spouse_benefit_at_67,
+                ss.spouse_claiming_age,
+                ss.cola_rate,
+            ),
+            None if gp is None else (
+                tuple(sorted(gp.equity_by_age.items())),
+                gp.pre_retirement_years,
+                gp.post_retirement_years,
+                gp.tent_equity_pct,
+                gp.tent_ramp_years,
+            ),
+            tuple(
+                (
+                    aid,
+                    a.account_type,
+                    a.asset_class,
+                    a.equity_pct,
+                    a.growth_rate,
+                    a.growth_rate_optimistic,
+                    a.growth_rate_pessimistic,
+                    a.expense_ratio,
+                    a.return_volatility,
+                    a.is_depreciating,
+                    a.owner,
+                )
+                for aid, a in self.accounts.items()
+            ),
+            tuple(
+                (
+                    s.id,
+                    s.name,
+                    s.owner,
+                    s.monthly_amount,
+                    s.start_date,
+                    s.end_date,
+                    s.growth_rate,
+                    s.is_w2,
+                    s.is_passive,
+                    s.is_ss,
+                    None if s.base_salary is None else tuple(sorted(s.base_salary.items())),
+                    None if s.bonus is None else (s.bonus.annual, s.bonus.growth_rate, s.bonus.payment_month),
+                    None if s.equity is None else (
+                        s.equity.ticker,
+                        s.equity.current_price,
+                        s.equity.end_date,
+                        tuple(
+                            (
+                                g.id,
+                                g.grant_date,
+                                g.total_shares,
+                                g.vesting_pattern,
+                                g.cliff_shares,
+                                g.periodic_shares,
+                                g.cliff_date,
+                                g.cliff_replaces_first_vest,
+                                g.status,
+                                g.first_vest_date,
+                            )
+                            for g in s.equity.grants
+                        ),
+                        None if s.equity.refreshers is None else (
+                            s.equity.refreshers.annual_shares,
+                            s.equity.refreshers.grant_month,
+                            s.equity.refreshers.vesting_pattern,
+                            s.equity.refreshers.vesting_delay_months,
+                            s.equity.refreshers.start_year,
+                            s.equity.refreshers.end_year,
+                            s.equity.refreshers.growth_rate,
+                        ),
+                    ),
+                )
+                for s in sc.income_streams
+            ),
+            tuple(
+                (
+                    e.id,
+                    e.name,
+                    e.monthly_amount,
+                    e.start_date,
+                    e.end_date,
+                    e.growth_rate,
+                    e.real_growth_rate,
+                    e.is_one_time,
+                    e.one_time_amount,
+                    e.one_time_date,
+                    e.category,
+                    e.is_must_spend,
+                    e.min_reduction,
+                )
+                for e in sc.expenses
+            ),
+            tuple(
+                (ev.trigger_age, ev.expense_id, ev.new_monthly_amount, ev.duration_years)
+                for ev in sc.age_events
+            ),
+            len(sc.mortgages),
+            len(sc.housing_events),
+        )
+
+    def _get_year_cache(
+        self,
+        scenario_name: str,
+        stress_level: float,
+        return_volatility: float,
+        stochastic: bool,
+    ):
+        rates = self.scenario.economic.get_rate(scenario_name)
+        rates["scenario"] = scenario_name
+        state_guard = self._build_year_state_guard(rates)
+        key = (scenario_name, stress_level, return_volatility, stochastic, state_guard)
+
+        caches = getattr(self, "_year_caches", None)
+        if caches is None or getattr(self, "_year_cache_rules", None) is not self.rules:
+            caches = self._year_caches = {}
+            self._year_cache_rules = self.rules
+
+        cached = caches.get(key)
+        if cached is not None:
+            return cached
+
+        inflation_rate = rates["general_inflation"]
+        conv = self.scenario.monetary_convention
+        is_nom = conv == MonetaryConvention.NOMINAL
+        monetary_policy = MonetaryPolicy(conv, self.start_year, inflation_rate)
+
+        primary_death_year = self.scenario.primary.birth_date.year + self.scenario.primary.longevity_age
+        spouse_death_year = (
+            self.scenario.spouse.birth_date.year + self.scenario.spouse.longevity_age
+            if self.scenario.spouse is not None
+            else primary_death_year
+        )
+        max_year = max(primary_death_year, spouse_death_year) + 1
+        has_dynamic_mortgages = bool(self.scenario.mortgages or self.scenario.housing_events)
+
+        per_year = {}
+        excess_med = rates.get("medical_inflation", 0.034) - rates.get("general_inflation", 0.025)
+        one_plus_inf = 1.0 + inflation_rate
+        bond_vol = self.scenario.economic.bond_return_volatility
+        bond_rate = monetary_policy.portfolio_return_to_convention(rates["bond_real_return"], inflation_rate)
+        exp_scale = one_plus_inf if is_nom else 1.0
+        spouse_present = self.scenario.spouse is not None
+
+        for year in range(self.start_year, max_year + 30):
+            p_age = year - self.scenario.primary.birth_date.year
+            s_age = (
+                year - self.scenario.spouse.birth_date.year
+                if spouse_present
+                else p_age
+            )
+            years_from_base = year - self.start_year
+            inf_factor = one_plus_inf ** years_from_base
+            nominal_factor = 1.0 if is_nom else inf_factor
+            adj_factor = inf_factor if is_nom else 1.0
+
+            snap = (
+                stochastic_alive_snapshot(year, self.scenario.dependents, p_age, s_age, spouse_present=spouse_present)
+                if stochastic
+                else survivor_snapshot(year, self.scenario.primary, self.scenario.spouse, self.scenario.dependents)
+            )
+            filing_status = normalize_filing_status(snap.filing_status)
+            law = self.rules.law_for_year(year, fallback_inflation=inflation_rate)
+
+            p_ret = self._is_retired(year, self.scenario.primary)
+            s_ret = True if not spouse_present else self._is_retired(year, self.scenario.spouse)
+            active_owners = frozenset(owner for owner, retired in (("primary", p_ret), ("spouse", s_ret)) if not retired)
+
+            inc_data = self.calculate_annual_income(year, scenario_name)
+            ss_p = (
+                self.calculate_social_security(year, self.scenario.primary)
+                if p_age >= self.scenario.social_security.primary_claiming_age
+                else 0.0
+            )
+            ss_s = (
+                self.calculate_social_security(year, self.scenario.spouse)
+                if spouse_present and s_age >= self.scenario.social_security.spouse_claiming_age
+                else 0.0
+            )
+            ss_inc = compute_survivor_ss_benefit(ss_p, ss_s, snap.primary_alive, snap.spouse_alive) * adj_factor
+            med_extra = self._medical_inflation_extra(year, excess_med) * adj_factor
+            surv_ratio = self.scenario.survivor_expense_ratio if snap.survivor is not None else 1.0
+
+            exp_data = (
+                None
+                if has_dynamic_mortgages
+                else self.calculate_annual_expenses(year, scenario_name, stress_level=stress_level)
+            )
+
+            num_children = sum(1 for dep in self.scenario.dependents if 0 <= year - dep.birth_date.year < 17)
+
+            acct_params = {}
+            for aid, account in self.accounts.items():
+                if account.asset_class == "cash" or account.account_type in {"checking", "cash", "savings", "money_market"}:
+                    r = monetary_policy.portfolio_return_to_convention((account.growth_rate or 0.0) - account.expense_ratio, inflation_rate)
+                    if is_nom and year == self.start_year:
+                        r = (1.0 + r) / one_plus_inf - 1.0
+                    acct_params[aid] = ("fixed", r)
+                elif account.account_type == "real_estate" or account.is_depreciating or account.growth_rate == 0:
+                    rate = (
+                        -0.04
+                        if account.is_depreciating
+                        else account.growth_rate
+                        if account.growth_rate is not None
+                        else rates["housing_appreciation"]
+                        if account.account_type == "real_estate"
+                        else 0.0
+                    )
+                    r = monetary_policy.portfolio_return_to_convention(rate, inflation_rate)
+                    if is_nom and year == self.start_year:
+                        r = (1.0 + r) / one_plus_inf - 1.0
+                    acct_params[aid] = ("fixed", r)
+                else:
+                    alloc = self._account_allocation(account, year)
+                    mean = self.get_growth_rate_for_allocation(account, alloc, scenario_name)
+                    eq_vol = account.return_volatility if account.return_volatility is not None else return_volatility
+                    eq_pct_vol = alloc.equity_pct * eq_vol
+                    bond_pct_vol = alloc.bond_pct * bond_vol
+                    exp_adj = account.expense_ratio * exp_scale
+                    acct_params[aid] = (
+                        "market",
+                        mean,
+                        eq_pct_vol,
+                        bond_pct_vol,
+                        alloc.equity_pct,
+                        alloc.bond_pct,
+                        bond_rate,
+                        exp_adj,
+                        is_nom and year == self.start_year,
+                    )
+
+            per_year[year] = (
+                p_age,
+                s_age,
+                years_from_base,
+                inf_factor,
+                nominal_factor,
+                adj_factor,
+                snap,
+                filing_status,
+                law,
+                p_ret,
+                s_ret,
+                active_owners,
+                inc_data,
+                ss_inc,
+                med_extra,
+                surv_ratio,
+                exp_data,
+                num_children,
+                acct_params,
+                date(year, 12, 31),
+                date(year, 1, 1),
+            )
+
+        if len(caches) >= 32:
+            caches.clear()
+        cached = (rates, inflation_rate, is_nom, monetary_policy, max_year, has_dynamic_mortgages, per_year)
+        caches[key] = cached
+        return cached
+
+    # ------------------------------------------------------------------
+    # Monte Carlo single simulation
     # ------------------------------------------------------------------
     def run_single_simulation(
         self,
@@ -1642,9 +2125,24 @@ class RetirementPlanner:
         taxes, ACA subsidy, net worth) are returned under "projections"
         — used by the MC↔deterministic parity harness.
         """
-        from .outcomes import OutcomeTracker
-        access_assessed = (self.input_readiness["access_assessed"]
-                           and self.scenario.withdrawal_access_policy == "penalty_free")
+        if stress_level is None:
+            stress_level = getattr(self, "stress_level", 0.0)
+        stress_level = max(0.0, min(1.0, stress_level))
+
+        (
+            rates,
+            inflation_rate,
+            is_nom,
+            monetary_policy,
+            default_max_year,
+            has_dynamic_mortgages,
+            per_year,
+        ) = self._get_year_cache(scenario_name, stress_level, return_volatility, stochastic)
+
+        access_assessed = (
+            self.input_readiness["access_assessed"]
+            and self.scenario.withdrawal_access_policy == "penalty_free"
+        )
         outcome_tracker = OutcomeTracker(access_assessed)
         years_with_spending_cuts = 0
         maximum_spending_cut_fraction = 0.0
@@ -1661,90 +2159,79 @@ class RetirementPlanner:
         net_worth_by_year: Dict[int, float] = {}
         projections = [] if collect_projections else None
         run_warnings = list(self.model_warnings)
-        # Stress level: 0 = normal, 1 = max discretionary cuts
-        # (None → planner-level default set via CLI --stress).
-        if stress_level is None:
-            stress_level = getattr(self, "stress_level", 0.0)
-        stress_level = max(0.0, min(1.0, stress_level))
 
-        # Starting balances
-        balances: Dict[str, float] = {}
-        for account_id, account in self.accounts.items():
-            balances[account_id] = account.balance
-
-        # Track mortgage balances separately — amortized annually and
-        # subtracted from net worth as liabilities.
-        mortgage_balances: Dict[str, float] = {}
-        for mortgage in self.scenario.mortgages:
-            mortgage_balances[mortgage.id] = mortgage.balance
-
-        # Mortgages created by housing events: id -> (rate, payment, start)
+        balances: Dict[str, float] = {aid: acc.balance for aid, acc in self.accounts.items()}
+        mortgage_balances: Dict[str, float] = {m.id: m.balance for m in self.scenario.mortgages}
         event_mortgage_terms: Dict[str, tuple] = {}
-        mortgage_property_map = {
-            m.id: m.property_id for m in self.scenario.mortgages
-        }
+        has_housing_events = bool(self.scenario.housing_events)
+        mortgage_property_map = (
+            {m.id: m.property_id for m in self.scenario.mortgages}
+            if has_housing_events
+            else {}
+        )
 
-        # Use supplied aggregate basis; missing basis retains the legacy balance assumption.
         cost_basis = CostBasisTracker()
-        for account_id, account in self.accounts.items():
-            if account.tax_treatment == "taxable":
-                cost_basis.set_basis(account_id, account.cost_basis if account.cost_basis is not None else account.balance)
+        for aid, acc in self.accounts.items():
+            if acc.tax_treatment == "taxable":
+                cost_basis.set_basis(aid, acc.cost_basis if acc.cost_basis is not None else acc.balance)
 
-
-        rates = self.scenario.economic.get_rate(scenario_name)
-        rates["scenario"] = scenario_name
-        inflation_rate = rates["general_inflation"]
         run_accounts = dict(self.accounts)
         surplus_destination = self.scenario.surplus_account_id
         if surplus_destination is None:
-            surplus_destination = next((aid for aid, a in run_accounts.items() if a.liquid and a.account_type == "checking"), None)
+            surplus_destination = next(
+                (aid for aid, a in run_accounts.items() if a.liquid and a.account_type == "checking"),
+                None,
+            )
         if surplus_destination is None:
-            surplus_destination = next((aid for aid, a in run_accounts.items() if a.liquid and a.tax_treatment == "taxable" and a.account_type not in {"real_estate", "vehicle", "hsa", "529"}), None)
+            surplus_destination = next(
+                (
+                    aid
+                    for aid, a in run_accounts.items()
+                    if a.liquid
+                    and a.tax_treatment == "taxable"
+                    and a.account_type not in {"real_estate", "vehicle", "hsa", "529"}
+                ),
+                None,
+            )
         if surplus_destination is None:
             surplus_destination = "_unallocated_cash"
-            run_accounts[surplus_destination] = Account(surplus_destination, "Unallocated cash", "checking", "taxable", 0, growth_rate=0, asset_class="cash")
+            run_accounts[surplus_destination] = Account(
+                surplus_destination,
+                "Unallocated cash",
+                "checking",
+                "taxable",
+                0,
+                growth_rate=0,
+                asset_class="cash",
+            )
             balances[surplus_destination] = 0.0
             cost_basis.set_basis(surplus_destination, 0.0)
+
         birth_dates = {"primary": self.scenario.primary.birth_date}
         if self.scenario.spouse:
             birth_dates["spouse"] = self.scenario.spouse.birth_date
         withdrawal_engine = WithdrawalEngine(
-            run_accounts, cost_basis, self.scenario.withdrawal_access_policy,
-            birth_dates, self.start_year, self.contribution_policy, self.rules)
-        tax_law_registry = self.rules
-
-        # Monetary policy for convention-aware conversion
-        monetary_policy = MonetaryPolicy(
-            convention=self.scenario.monetary_convention,
-            base_year=self.start_year,
-            inflation=inflation_rate,
+            run_accounts,
+            cost_basis,
+            self.scenario.withdrawal_access_policy,
+            birth_dates,
+            self.start_year,
+            self.contribution_policy,
+            self.rules,
         )
-
-        # Track MAGI by year for IRMAA 2-year lookback
+        withdrawal_engine.contribution_inflation = inflation_rate
         magi_history: Dict[int, float] = {}
-
-        # Withdrawal strategy tracking
         portfolio_peak = 0.0
-
-        # Starting portfolio for guardrails planned path
         self._starting_portfolio = self._liquid_portfolio(balances)
-
-        # Historical return sequence index (for sequential replay)
         _hist_idx = 0
+        hist_override = getattr(self, "_historical_return_override", None)
 
-        # Local ownership map for the spousal rollover (R7).  Mutated only in
-        # this run's local state, never the shared Account objects, so Monte
-        # Carlo iterations stay isolated.
         owner_map: Dict[str, str] = {
             aid: (acc.owner or "primary").lower()
-            for aid, acc in self.accounts.items()}
+            for aid, acc in self.accounts.items()
+        }
         rollover_done = False
 
-        # --- Stochastic mortality (optional) ---
-        # Sample ONE household death age from the SSA 2023 tables; both
-        # spouses die together at that year (simplification). The run ends
-        # once the sampled age is passed. Deterministic (stochastic=False)
-        # keeps the configured-longevity horizon below.
         stochastic_death_age = None
         if stochastic:
             _mm = MortalityModel()
@@ -1754,693 +2241,898 @@ class RetirementPlanner:
                 rng=rng,
             )
 
-        # Run until the LAST death: the younger/longer-lived person sets
-        # the horizon (estate tax is assessed when both are gone). In
-        # stochastic mode the horizon is the single sampled death year.
-        # Issue #3: when spouse is None (single-household), the horizon
-        # is the primary's death year + 1 alone.
-        primary_death_year = (
-            self.scenario.primary.birth_date.year
-            + self.scenario.primary.longevity_age
-        )
-        spouse_death_year = (
-            self.scenario.spouse.birth_date.year
-            + self.scenario.spouse.longevity_age
-            if self.scenario.spouse is not None
-            else primary_death_year
-        )
         max_year = (
             self.scenario.primary.birth_date.year + stochastic_death_age + 1
             if stochastic and stochastic_death_age is not None
-            else max(primary_death_year, spouse_death_year) + 1
+            else default_max_year
         )
 
-        for year in range(self.start_year, max_year):
-            # Single-household: treat spouse as having the same birth year
-            # as the primary so the context (ages, survivor state) stays
-            # well-defined. The if-sentinel downstream keys off the
-            # presence of scenario.spouse, not these values.
-            spouse_birth_year = (
-                self.scenario.spouse.birth_date.year
-                if self.scenario.spouse is not None
-                else self.scenario.primary.birth_date.year
-            )
-            context = make_year_context(
-                year, self.start_year,
-                self.scenario.primary.birth_date.year,
-                spouse_birth_year,
-            )
-            primary_age = context.primary_age
-            spouse_age = context.spouse_age
-            younger_age = context.younger_age
-            years_from_base = context.years_from_base
-            yearly_state = make_state(context, balances, mortgage_balances)
+        rho = self.scenario.economic.equity_bond_correlation
+        bond_indep_coef = math.sqrt(max(0.0, 1.0 - rho * rho))
+        one_plus_inf = 1.0 + inflation_rate
+        generator = rng if rng is not None else (np.random.default_rng() if return_volatility > 0.0 else None)
 
-            # --- Filing status (KTD1/KTD8) ---
-            # One longevity-derived survivor snapshot per year, shared with
-            # Monte Carlo. Normalize to the FilingStatus enum before every
-            # tax call so brackets/deductions resolve correctly.
-            if stochastic:
-                # Simplified "both die together" model: the household stays
-                # MFJ (both alive) until the single sampled death year, then
-                # the run ends. No survivor transitions, rollover, or estate.
-                snap = stochastic_alive_snapshot(
-                    year,
-                    self.scenario.dependents,
+        all_expenses = self.scenario.expenses
+        medical_recurring_ids = [
+            e.id for e in all_expenses if e.category == "medical" and not e.is_one_time
+        ]
+        charity_deductible_ids = [
+            e.id for e in all_expenses if e.tax_deductible and e.category == "charity"
+        ]
+        funded_expense_defs = [
+            (e.id, e.funding_account, run_accounts[e.funding_account], e.hsa_qualified, e.payment_kind)
+            for e in all_expenses
+            if e.funding_account
+        ]
+        liquid_economic_ids = [
+            aid
+            for aid, a in run_accounts.items()
+            if a.liquid and a.account_type not in {"real_estate", "vehicle", "529"}
+        ]
+        liquid_portfolio_ids = [
+            aid
+            for aid, a in self.accounts.items()
+            if a.liquid and a.account_type not in {"real_estate", "vehicle", "529", "hsa"}
+        ]
+        liquid_taxable_ids = (
+            [
+                aid
+                for aid, a in run_accounts.items()
+                if a.liquid
+                and a.tax_treatment == "taxable"
+                and a.account_type not in {"real_estate", "vehicle", "hsa", "529"}
+            ]
+            if collect_projections
+            else ()
+        )
+        has_unalloc_cash = "_unallocated_cash" in balances
+        has_rollovers = bool(self.scenario.rollover_events)
+        has_roth_conv = bool(self.scenario.roth_conversions)
+        has_windfalls = bool(self.scenario.windfalls)
+        has_employer_hsa = any(
+            facts.get("hsa_employer_contribution_by_year")
+            for facts in self.contribution_policy.get("owners", {}).values()
+        )
+        has_pretax_accounts = bool(withdrawal_engine._pretax_accounts)
+        has_contrib_accounts = bool(withdrawal_engine._eligible_contrib)
+
+        def employee_amount(aid: str, total: float) -> float:
+            a = run_accounts[aid]
+            if a.employer_match <= 0:
+                return total
+            uncapped = total / (1.0 + a.employer_match)
+            if a.employer_match_limit > 0:
+                capped = total - a.employer_match * a.employer_match_limit
+                return uncapped if uncapped >= capped else capped
+            return uncapped
+
+        for year in range(self.start_year, max_year):
+            year_entry = per_year.get(year)
+            if year_entry is None:
+                # Fallback only if stochastic mortality exceeds +30y precomputation
+                p_age = year - self.scenario.primary.birth_date.year
+                s_age = (
+                    year - self.scenario.spouse.birth_date.year
+                    if self.scenario.spouse is not None
+                    else p_age
+                )
+                years_from_base = year - self.start_year
+                inf_factor = one_plus_inf ** years_from_base
+                nominal_factor = 1.0 if is_nom else inf_factor
+                adj_factor = inf_factor if is_nom else 1.0
+                snap = (
+                    stochastic_alive_snapshot(
+                        year, self.scenario.dependents, p_age, s_age, spouse_present=self.scenario.spouse is not None
+                    )
+                    if stochastic
+                    else survivor_snapshot(year, self.scenario.primary, self.scenario.spouse, self.scenario.dependents)
+                )
+                filing_status = normalize_filing_status(snap.filing_status)
+                law = self.rules.law_for_year(year, fallback_inflation=inflation_rate)
+                primary_retired = self._is_retired(year, self.scenario.primary)
+                spouse_retired = True if self.scenario.spouse is None else self._is_retired(year, self.scenario.spouse)
+                active_owners = frozenset(
+                    owner for owner, retired in (("primary", primary_retired), ("spouse", spouse_retired)) if not retired
+                )
+                income_data = self.calculate_annual_income(year, scenario_name)
+                ss_p = (
+                    self.calculate_social_security(year, self.scenario.primary)
+                    if p_age >= self.scenario.social_security.primary_claiming_age
+                    else 0.0
+                )
+                ss_s = (
+                    self.calculate_social_security(year, self.scenario.spouse)
+                    if self.scenario.spouse is not None and s_age >= self.scenario.social_security.spouse_claiming_age
+                    else 0.0
+                )
+                ss_income = compute_survivor_ss_benefit(ss_p, ss_s, snap.primary_alive, snap.spouse_alive) * adj_factor
+                excess_med = rates.get("medical_inflation", 0.034) - rates.get("general_inflation", 0.025)
+                med_extra = self._medical_inflation_extra(year, excess_med) * adj_factor
+                survivor_expense_ratio = self.scenario.survivor_expense_ratio if snap.survivor is not None else 1.0
+                cached_exp_data = (
+                    None
+                    if has_dynamic_mortgages
+                    else self.calculate_annual_expenses(year, scenario_name, stress_level=stress_level)
+                )
+                num_children = sum(1 for dep in self.scenario.dependents if 0 <= year - dep.birth_date.year < 17)
+                acct_params = {}
+                sale_date_end = date(year, 12, 31)
+                access_date_start = date(year, 1, 1)
+                primary_age, spouse_age = p_age, s_age
+            else:
+                (
                     primary_age,
                     spouse_age,
-                    spouse_present=self.scenario.spouse is not None,
-                )
-                filing_status = normalize_filing_status(snap.filing_status)
-            else:
-                snap = survivor_snapshot(
-                    year, self.scenario.primary, self.scenario.spouse,
-                    self.scenario.dependents,
-                )
-                filing_status = normalize_filing_status(snap.filing_status)
+                    years_from_base,
+                    inf_factor,
+                    nominal_factor,
+                    adj_factor,
+                    snap,
+                    filing_status,
+                    law,
+                    primary_retired,
+                    spouse_retired,
+                    active_owners,
+                    income_data,
+                    ss_income,
+                    med_extra,
+                    survivor_expense_ratio,
+                    cached_exp_data,
+                    num_children,
+                    acct_params,
+                    sale_date_end,
+                    access_date_start,
+                ) = year_entry
 
-                # Spousal rollover (R7): at the first death, reassign eligible
-                # pre-tax account ownership to the survivor in local state only.
-                if snap.survivor is not None and not rollover_done:
-                    deceased = ("spouse" if snap.survivor == "primary"
-                                else "primary")
-                    rollover_pretax_ownership(
-                        owner_map, self.accounts, deceased, snap.survivor)
-                    rollover_done = True
-
-            # Get tax law for this year
-            law = tax_law_registry.law_for_year(year, fallback_inflation=inflation_rate)
+            if not stochastic and snap.survivor is not None and not rollover_done:
+                deceased = "spouse" if snap.survivor == "primary" else "primary"
+                rollover_pretax_ownership(owner_map, self.accounts, deceased, snap.survivor)
+                rollover_done = True
 
             if stochastic:
                 if primary_age > stochastic_death_age:
                     break
-            elif (
-                primary_age > self.scenario.primary.longevity_age
-                and (
-                    self.scenario.spouse is None
-                    or spouse_age > self.scenario.spouse.longevity_age
-                )
+            elif primary_age > self.scenario.primary.longevity_age and (
+                self.scenario.spouse is None or spouse_age > self.scenario.spouse.longevity_age
             ):
                 break
 
-            nominal_factor = monetary_policy.to_nominal_for_tax(1.0, year)
             withdrawal_engine.nominal_factor = nominal_factor
-            if self.scenario.monetary_convention == MonetaryConvention.REAL and year > self.start_year:
-                for aid in cost_basis.basis_by_account:
-                    cost_basis.basis_by_account[aid] /= (1 + inflation_rate)
-            rmd_factor = (1 + inflation_rate) if self.scenario.monetary_convention == MonetaryConvention.REAL and year > self.start_year else 1.0
-            withdrawal_engine.rmd_reference_balances = {aid: value / rmd_factor for aid, value in balances.items()}
+            if not is_nom and year > self.start_year:
+                bb = cost_basis.basis_by_account
+                for aid in bb:
+                    bb[aid] /= one_plus_inf
+            rmd_factor = one_plus_inf if (not is_nom and year > self.start_year) else 1.0
+            if has_pretax_accounts and (primary_age >= 70 or spouse_age >= 70 or has_rollovers):
+                withdrawal_engine.rmd_reference_balances = {aid: val / rmd_factor for aid, val in balances.items()}
+            else:
+                withdrawal_engine.rmd_reference_balances = None
             withdrawal_engine.rmd_year = year
-            taxable_cash_opening = sum(max(0.0, balances.get(aid, 0.0)) for aid, a in run_accounts.items()
-                if a.liquid and a.tax_treatment == "taxable" and a.account_type not in {"real_estate", "vehicle", "hsa", "529"})
-            # Shared equity/bond shocks preserve common market risk across accounts.
-            generator = rng if rng is not None else np.random.default_rng()
-            equity_z, independent_bond_z = generator.normal(size=2) if return_volatility > 0 else (0.0, 0.0)
-            rho = self.scenario.economic.equity_bond_correlation
-            bond_z = rho * equity_z + math.sqrt(max(0.0, 1 - rho * rho)) * independent_bond_z
-            historical = (self._historical_return_override[_hist_idx]
-                          if self._historical_return_override is not None
-                          and _hist_idx < len(self._historical_return_override) else None)
-            investment_ordinary = investment_qualified = investment_cash = investment_capital_gains = 0.0
-            investment_by_account = {}
-            from .investment_income import distribute
-            for account_id in list(balances):
-                account = run_accounts.get(account_id)
-                if account is None or balances[account_id] <= 0:
-                    continue
-                actual_rate = self._annual_account_return(
-                    account, year, scenario_name, rates, return_volatility,
-                    equity_z, bond_z, historical)
-                # The base row uses price index 1, just like its income,
-                # expenses and tax conversions. Later rows advance the index.
-                if self.scenario.monetary_convention == MonetaryConvention.NOMINAL and year == self.start_year:
-                    actual_rate = (1.0 + actual_rate) / (1.0 + inflation_rate) - 1.0
-                opening = balances[account_id]
-                balances[account_id] *= max(0.0, 1.0 + actual_rate)
-                balance, basis, ordinary_dist, qualified_dist, cash_dist, gain_dist = distribute(
-                    account, opening, balances[account_id], cost_basis.get_basis(account_id, 0.0), rmd_factor)
-                balances[account_id] = balance
-                cost_basis.set_basis(account_id, basis)
-                investment_ordinary += ordinary_dist
-                investment_qualified += qualified_dist
-                investment_cash += cash_dist
-                investment_capital_gains += gain_dist
-                if ordinary_dist + qualified_dist + gain_dist > 0:
-                    investment_by_account[account_id] = {"ordinary": ordinary_dist, "qualified_dividends": qualified_dist, "capital_gains": gain_dist, "cash": cash_dist, "reinvested": ordinary_dist + qualified_dist + gain_dist - cash_dist}
 
-            # Advance historical return index (one position per simulated year)
-            if self._historical_return_override is not None:
+            taxable_cash_opening = (
+                sum(max(0.0, balances.get(aid, 0.0)) for aid in liquid_taxable_ids)
+                if collect_projections
+                else 0.0
+            )
+
+            # Shared equity/bond shocks preserve common market risk across accounts.
+            if return_volatility > 0.0:
+                equity_z, independent_bond_z = generator.normal(size=2)
+                bond_z = rho * equity_z + bond_indep_coef * independent_bond_z
+            else:
+                equity_z = bond_z = 0.0
+
+            historical = (
+                hist_override[_hist_idx]
+                if hist_override is not None and _hist_idx < len(hist_override)
+                else None
+            )
+
+            investment_ordinary = investment_qualified = investment_cash = investment_capital_gains = 0.0
+            investment_by_account = {} if collect_projections else None
+            for account_id, opening in list(balances.items()):
+                if opening <= 0.0:
+                    continue
+                account = run_accounts.get(account_id)
+                if account is None:
+                    continue
+                p = acct_params.get(account_id)
+                if p is None:
+                    actual_rate = self._annual_account_return(
+                        account, year, scenario_name, rates, return_volatility,
+                        equity_z, bond_z, historical,
+                    )
+                    if is_nom and year == self.start_year:
+                        actual_rate = (1.0 + actual_rate) / one_plus_inf - 1.0
+                elif p[0] == "fixed":
+                    actual_rate = p[1]
+                else:
+                    _, mean, eq_pct_vol, bond_pct_vol, eq_pct, bond_pct, bond_rate, exp_adj, is_start_nom = p
+                    if historical is not None:
+                        eq_rate = historical if is_nom else ((1.0 + historical) / one_plus_inf - 1.0)
+                        actual_rate = eq_pct * eq_rate + bond_pct * bond_rate - exp_adj
+                    elif return_volatility <= 0.0:
+                        actual_rate = mean
+                    else:
+                        shock = eq_pct_vol * equity_z + bond_pct_vol * bond_z
+                        if is_nom:
+                            shock *= one_plus_inf
+                        actual_rate = mean + shock
+                    if is_start_nom:
+                        actual_rate = (1.0 + actual_rate) / one_plus_inf - 1.0
+
+                grown = opening * (1.0 + actual_rate) if actual_rate > -1.0 else 0.0
+                balances[account_id] = grown
+                if (
+                    account.tax_treatment == "taxable"
+                    and account.account_type not in {"real_estate", "vehicle"}
+                    and (account.dividend_yield or account.interest_yield or account.capital_gain_yield)
+                ):
+                    balance, basis, o_d, q_d, c_d, g_d = distribute(
+                        account, opening, grown, cost_basis.get_basis(account_id, 0.0), rmd_factor
+                    )
+                    balances[account_id] = balance
+                    cost_basis.set_basis(account_id, basis)
+                    investment_ordinary += o_d
+                    investment_qualified += q_d
+                    investment_cash += c_d
+                    investment_capital_gains += g_d
+                    if collect_projections and (o_d + q_d + g_d > 0.0):
+                        investment_by_account[account_id] = {
+                            "ordinary": o_d,
+                            "qualified_dividends": q_d,
+                            "capital_gains": g_d,
+                            "cash": c_d,
+                            "reinvested": o_d + q_d + g_d - c_d,
+                        }
+
+            if hist_override is not None:
                 _hist_idx += 1
 
-            # --- Step 2: Retirement status (used below) ---
-            primary_retired = self._is_retired(year, self.scenario.primary)
-            # Issue #3: spouse is optional. Single-household: there is
-            # no spouse, so the spouse is treated as already retired
-            # (no further spousal income, no SS spousal benefit).
-            if self.scenario.spouse is None:
-                spouse_retired = True
-            else:
-                spouse_retired = self._is_retired(year, self.scenario.spouse)
-
-            # --- Step 3: Income ---
-            income_data = self.calculate_annual_income(year, scenario_name)
-            annual_income = income_data["total"]
-
-            # In NOMINAL mode, inflate income to year-of dollars
-            annual_income = monetary_policy.adjust_for_inflation(
-                annual_income, year, inflation_rate,
-            )
-
-            annual_income += investment_cash
-
-            # Social Security (R4): claimed-benefit-only survivor benefit.
-            # The death year retains both payable benefits; after a death
-            # the survivor receives the higher of their own and the
-            # deceased person's payable benefit — no benefit is invented
-            # for an unclaimed deceased spouse.
-            ss_primary_annual = (
-                self.calculate_social_security(year, self.scenario.primary)
-                if primary_age >= self.scenario.social_security.primary_claiming_age
-                else 0.0)
-            # Issue #3: spouse is optional. Single-household plans
-            # have no spousal SS benefit to compute.
-            if self.scenario.spouse is None:
-                ss_spouse_annual = 0.0
-            else:
-                ss_spouse_annual = (
-                    self.calculate_social_security(year, self.scenario.spouse)
-                    if spouse_age >= self.scenario.social_security.spouse_claiming_age
-                    else 0.0)
-            ss_income = compute_survivor_ss_benefit(
-                ss_primary_annual, ss_spouse_annual,
-                snap.primary_alive, snap.spouse_alive)
-            # In NOMINAL mode, inflate SS (it already has COLA but
-            # we need the base-year → year inflation for convention)
-            ss_income = monetary_policy.adjust_for_inflation(
-                ss_income, year, inflation_rate,
-            )
-            annual_income += ss_income
+            # Income
+            non_ss_income = income_data["total"]
+            annual_income = non_ss_income * adj_factor + investment_cash + ss_income
             total_ss += ss_income
 
-            # --- Step 4: Expenses ---
-            expense_data = self.calculate_annual_expenses(
-                year, scenario_name, stress_level=stress_level,
-                mortgage_balances=mortgage_balances,
-                event_mortgage_terms=event_mortgage_terms,)
-            annual_expenses = expense_data["total"]
+            # Expenses (never mutate cached_exp_data in place!)
+            if cached_exp_data is not None:
+                expense_data = dict(cached_exp_data) if collect_projections else cached_exp_data
+            else:
+                expense_data = self.calculate_annual_expenses(
+                    year,
+                    scenario_name,
+                    stress_level=stress_level,
+                    mortgage_balances=mortgage_balances,
+                    event_mortgage_terms=event_mortgage_terms,
+                )
+            annual_expenses = (expense_data["total"] * adj_factor + med_extra) * survivor_expense_ratio
 
-            # In NOMINAL mode, inflate expenses to year-of dollars
-            annual_expenses = monetary_policy.adjust_for_inflation(
-                annual_expenses, year, inflation_rate,
-            )
-
-            # Medical inflation: healthcare grows at medical minus
-            # general inflation, compounded from the current cost level.
-            excess = rates.get("medical_inflation", 0.034) - rates.get(
-                "general_inflation", 0.025)
-            annual_expenses += monetary_policy.adjust_for_inflation(
-                self._medical_inflation_extra(year, excess),
-                year, inflation_rate,
-            )
-
-            survivor_expense_ratio = self.scenario.survivor_expense_ratio if snap.survivor is not None else 1.0
-            annual_expenses *= survivor_expense_ratio
-            # --- Step 4b: IRMAA Medicare surcharges (per-person) ---
-            # 2-year lookback: use MAGI from 2 years prior
-            lookback_year = year - 2
-            magi_2yr_ago = magi_history.get(lookback_year, 0.0)
-
-            # Medicare-covered adults: living adults at Medicare age (R5/KTD5).
+            # IRMAA Medicare surcharges
             num_medicare = snap.medicare_adult_count
-
             irmaa_amount = 0.0
             if num_medicare > 0:
-                # IRS uses combined household MAGI for IRMAA tiers
-                irmaa_amount = monetary_policy.from_nominal_after_tax(
-                    tax_law_irmaa(magi_2yr_ago, law, num_people=num_medicare), year)
+                magi_2yr_ago = magi_history.get(year - 2, 0.0)
+                irmaa_amount = tax_law_irmaa(magi_2yr_ago, law, num_people=num_medicare) / nominal_factor
                 annual_expenses += irmaa_amount
 
-            # --- Step 4c: ACA subsidy (per-person, pre-Medicare) ---
-            # The subsidy depends on MAGI, which includes withdrawal
-            # income, so it is recomputed inside the fixed-point loop
-            # below rather than here.  ACA family size uses the survivor
-            # definition: living adults plus active dependents (R5/KTD5).
             aca_family_size = snap.aca_family_size
 
-            # Resolve the strategy into actual expense IDs before any payment
-            # or tax deduction. Obligations and exhausted allowances stay fixed.
-            from .spending import realize_spending
-            scaled = lambda value: monetary_policy.adjust_for_inflation(value, year, inflation_rate) * survivor_expense_ratio
-            planned_by_expense = {key: scaled(value) for key, value in expense_data["by_expense"].items()}
-            obligations = max(0.0, annual_expenses - sum(planned_by_expense.values()))
+            # Realize spending
+            scale_exp = adj_factor * survivor_expense_ratio
+            by_exp = expense_data["by_expense"]
+            planned_by_expense = {k: v * scale_exp for k, v in by_exp.items()}
+            obligations = annual_expenses - sum(planned_by_expense.values())
+            if obligations < 0.0:
+                obligations = 0.0
             planned_by_expense["__obligations"] = obligations
-            allowances = {key: scaled(value) for key, value in expense_data["reducible_by_expense"].items()}
-            expense_data["spending_floor"] = max(0.0, annual_expenses - sum(allowances.values()))
-            planned_spending = annual_expenses + sum(scaled(expense_data["planned_by_expense"][key] - value) for key, value in expense_data["by_expense"].items())
+            allowances = {k: v * scale_exp for k, v in expense_data["reducible_by_expense"].items()}
+            spending_floor = annual_expenses - sum(allowances.values())
+            if spending_floor < 0.0:
+                spending_floor = 0.0
+            planned_src = expense_data["planned_by_expense"]
+            planned_spending = annual_expenses + sum((planned_src[k] - v) * scale_exp for k, v in by_exp.items())
+
             target = annual_expenses
             if primary_retired and spouse_retired:
-                target = self.apply_withdrawal_strategy(
-                    year, annual_expenses, self._liquid_portfolio(balances), portfolio_peak, expense_data)
+                liq = sum(balances[aid] for aid in liquid_portfolio_ids if balances[aid] > 0.0)
+                if has_unalloc_cash and balances["_unallocated_cash"] > 0.0:
+                    liq += balances["_unallocated_cash"]
+                ed_for_strat = dict(expense_data)
+                ed_for_strat["spending_floor"] = spending_floor
+                target = self.apply_withdrawal_strategy(year, annual_expenses, liq, portfolio_peak, ed_for_strat)
             actual_by_expense = realize_spending(planned_by_expense, allowances, target)
             annual_expenses = sum(actual_by_expense.values())
-            spending_cut = max(0.0, planned_spending - annual_expenses)
-            # Rebuild named categories from actual expense IDs (duplicate names
-            # aggregate for reporting, while funding and deductions stay per ID).
-            category_amounts = {}
-            for expense in self.scenario.expenses:
-                category_amounts[expense.name] = category_amounts.get(expense.name, 0.0) + actual_by_expense.get(expense.id, 0.0)
-            for key, value in expense_data["mortgage_payments"].items():
-                category_amounts[key] = category_amounts.get(key, 0.0) + scaled(value)
-            remainder = annual_expenses - sum(category_amounts.values())
-            if abs(remainder) > 1e-7:
-                category_amounts["Medical inflation, IRMAA and strategy adjustments"] = category_amounts.get("Medical inflation, IRMAA and strategy adjustments", 0.0) + remainder
-            expense_data["by_category"] = category_amounts
-            expense_data["actual_by_expense"] = actual_by_expense
+            spending_cut = planned_spending - annual_expenses
+            if spending_cut < 0.0:
+                spending_cut = 0.0
+
+            if collect_projections:
+                category_amounts = {}
+                for expense in all_expenses:
+                    category_amounts[expense.name] = category_amounts.get(expense.name, 0.0) + actual_by_expense.get(expense.id, 0.0)
+                for key, value in expense_data["mortgage_payments"].items():
+                    category_amounts[key] = category_amounts.get(key, 0.0) + value * scale_exp
+                remainder = annual_expenses - sum(category_amounts.values())
+                if abs(remainder) > 1e-7:
+                    category_amounts["Medical inflation, IRMAA and strategy adjustments"] = (
+                        category_amounts.get("Medical inflation, IRMAA and strategy adjustments", 0.0) + remainder
+                    )
+                expense_data["spending_floor"] = spending_floor
+                expense_data["by_category"] = category_amounts
+                expense_data["actual_by_expense"] = actual_by_expense
+
+            # Account-funded expenses
             funded_expenses = 0.0
             funded_capital_gains = 0.0
             funded_by_expense = {}
-            for expense in self.scenario.expenses:
-                if not expense.funding_account or expense.id not in actual_by_expense:
+            for eid, aid, source_account, hsa_q, pay_kind in funded_expense_defs:
+                if eid not in actual_by_expense:
                     continue
-                aid = expense.funding_account
-                source_account = run_accounts[aid]
-                if source_account.account_type == "hsa" and not expense.hsa_qualified:
+                if source_account.account_type == "hsa" and not hsa_q:
                     continue
                 if source_account.tax_treatment in {"pre_tax", "roth"}:
                     continue
-                requested = actual_by_expense[expense.id]
-                available = max(0.0, balances.get(aid, 0.0))
-                funded = min(available, requested)
-                if available > 0:
-                    used_basis = cost_basis.debit_basis(aid, cost_basis.get_basis(aid, 0.0) * funded / available)
-                    if (source_account.tax_treatment == "taxable" and expense.payment_kind != "in_kind"
-                            and source_account.account_type not in {"checking", "cash", "savings", "money_market"}):
+                requested = actual_by_expense[eid]
+                avail = balances.get(aid, 0.0)
+                if avail < 0.0:
+                    avail = 0.0
+                funded = avail if avail < requested else requested
+                if avail > 0.0:
+                    used_basis = cost_basis.debit_basis(aid, cost_basis.get_basis(aid, 0.0) * funded / avail)
+                    if (
+                        source_account.tax_treatment == "taxable"
+                        and pay_kind != "in_kind"
+                        and source_account.account_type not in {"checking", "cash", "savings", "money_market"}
+                    ):
                         funded_capital_gains += funded - used_basis
                 balances[aid] -= funded
                 funded_expenses += funded
-                funded_by_expense[expense.id] = funded
+                funded_by_expense[eid] = funded
             annual_expenses -= funded_expenses
-            # --- Step 4f: Pre-tax rollovers (e.g. 401k -> trad IRA) ---
-            # Complete rollovers before same-year conversions.
-            for ro in self.scenario.rollover_events:
-                if ro.event_date.year != year:
-                    continue
-                source = balances.get(ro.source_account, 0.0)
-                if source <= 0:
-                    continue
-                withdrawal_engine.rmd_reference_balances[ro.target_account] = withdrawal_engine.rmd_reference_balances.get(ro.target_account, 0.0) + withdrawal_engine.rmd_reference_balances.get(ro.source_account, 0.0)
-                withdrawal_engine.rmd_reference_balances[ro.source_account] = 0.0
-                balances[ro.source_account] = 0.0
-                balances[ro.target_account] = (
-                    balances.get(ro.target_account, 0.0) + source)
-                # Pre-tax -> pre-tax: no basis change
 
-            # --- Step 4e: Roth conversions ---
-            # Reserve each account's RMD before converting; an RMD cannot be converted.
-            reserves = {}
-            for aid, account in self.accounts.items():
-                age = spouse_age if owner_map[aid] == "spouse" else primary_age
-                birth_year = year - age
-                start_age = 75 if birth_year >= 1960 else 73 if birth_year >= 1951 else 72 if birth_year >= 1949 else 70.5
-                if account.tax_treatment == "pre_tax" and age >= start_age:
-                    reserves[aid] = withdrawal_engine.rmd_reference_balances.get(aid, 0.0) / _rmd_divisor(age)
-            rc_result = process_roth_conversions(
-                [replace(rc, annual_amount=monetary_policy.adjust_for_inflation(rc.annual_amount, year))
-                 for rc in self.scenario.roth_conversions], year, balances, rmd_reserves=reserves)
-            for conversion in rc_result.conversions:
-                target = run_accounts[conversion["target"]]
-                owner = owner_map.get(target.id, (target.owner or "primary").lower())
-                if target.account_type == "roth_ira":
-                    withdrawal_engine.access.add_conversion(owner, conversion["amount"] * nominal_factor, year)
-            if rc_result.total_converted > 0:
-                # Track for later use when building ordinary income
-                _roth_conversion_income = rc_result.ordinary_income_added
-            else:
-                _roth_conversion_income = 0.0
+            # Rollovers
+            if has_rollovers:
+                for ro in self.scenario.rollover_events:
+                    if ro.event_date.year != year:
+                        continue
+                    source = balances.get(ro.source_account, 0.0)
+                    if source <= 0.0:
+                        continue
+                    if withdrawal_engine.rmd_reference_balances is not None:
+                        withdrawal_engine.rmd_reference_balances[ro.target_account] = (
+                            withdrawal_engine.rmd_reference_balances.get(ro.target_account, 0.0)
+                            + withdrawal_engine.rmd_reference_balances.get(ro.source_account, 0.0)
+                        )
+                        withdrawal_engine.rmd_reference_balances[ro.source_account] = 0.0
+                    balances[ro.source_account] = 0.0
+                    balances[ro.target_account] = balances.get(ro.target_account, 0.0) + source
 
+            # Roth conversions
+            _roth_conversion_income = 0.0
+            if has_roth_conv:
+                reserves = {}
+                for aid, _account in withdrawal_engine._pretax_accounts:
+                    age = spouse_age if owner_map[aid] == "spouse" else primary_age
+                    birth_year = year - age
+                    start_age = 75 if birth_year >= 1960 else 73 if birth_year >= 1951 else 72 if birth_year >= 1949 else 70.5
+                    if age >= start_age:
+                        ref_b = (
+                            withdrawal_engine.rmd_reference_balances.get(aid, 0.0)
+                            if withdrawal_engine.rmd_reference_balances is not None
+                            else balances.get(aid, 0.0)
+                        )
+                        reserves[aid] = ref_b / _rmd_divisor(age)
+                rc_result = process_roth_conversions(
+                    [replace(rc, annual_amount=rc.annual_amount * adj_factor) for rc in self.scenario.roth_conversions],
+                    year,
+                    balances,
+                    rmd_reserves=reserves,
+                )
+                for conversion in rc_result.conversions:
+                    target_acct = run_accounts[conversion["target"]]
+                    owner = owner_map.get(target_acct.id, (target_acct.owner or "primary").lower())
+                    if target_acct.account_type == "roth_ira":
+                        withdrawal_engine.access.add_conversion(owner, conversion["amount"] * nominal_factor, year)
+                if rc_result.total_converted > 0:
+                    _roth_conversion_income = rc_result.ordinary_income_added
+
+            # Windfalls
             wage_events = {}
             event_ordinary = 0.0
             event_capital_gains = funded_capital_gains + investment_capital_gains
-            for windfall in self.scenario.windfalls:
-                if windfall.date.year != year:
-                    continue
-                target = windfall.goes_to_account
-                if not target or target not in balances:
-                    continue
-                amount = monetary_policy.adjust_for_inflation(windfall.amount, year)
-                if windfall.source_account:
-                    source = windfall.source_account
-                    available = max(0.0, balances.get(source, 0.0))
-                    amount = min(amount, available)
-                    basis_moved = cost_basis.debit_basis(source, cost_basis.get_basis(source, 0.0) * amount / available) if available else 0.0
-                    balances[source] -= amount
-                else:
-                    basis_moved = amount
-                balances[target] += amount
-                if self.accounts[target].tax_treatment == "taxable":
-                    cost_basis.set_basis(target, cost_basis.get_basis(target, 0.0) + basis_moved)
-                # Transfers do not create income merely because cash changes account.
-                taxable = windfall.taxable_amount
-                if taxable is None:
-                    taxable = windfall.amount if windfall.is_taxable and not windfall.source_account else 0.0
-                taxable = monetary_policy.adjust_for_inflation(taxable, year)
-                if windfall.wage_owner:
-                    wage_events[windfall.wage_owner] = wage_events.get(windfall.wage_owner, 0.0) + taxable
-                if windfall.taxable_kind == "capital_gains":
-                    event_capital_gains += taxable
-                else:
-                    event_ordinary += taxable
-            housing_shortfall = 0.0
-            created_mortgages = set()
-            for he in self.scenario.housing_events:
-                mortgages_before_event = set(mortgage_balances)
-                # Housing inputs are base-year purchasing-power amounts;
-                # loan contracts and statutory gain exclusions are nominal.
-                event_factor = monetary_policy.inflation_factor(year)
-                nominal_event = replace(he, **{key: getattr(he, key) * event_factor for key in (
-                    "sale_price", "purchase_price", "down_payment", "mortgage_amount",
-                    "selling_costs", "purchase_costs")})
-                nominal_balances = {aid: amount * nominal_factor for aid, amount in balances.items()}
-                before_event = dict(nominal_balances)
-                he_result = process_housing_event(
-                    nominal_event, year, nominal_balances, mortgage_balances,
-                    cost_basis=cost_basis.get_basis(he.property_id or "real_estate", 0.0) * nominal_factor,
-                    filing_status=filing_status.value, state=self.scenario.state,
-                    mortgage_property_map=mortgage_property_map,
-                    event_mortgage_terms=event_mortgage_terms, defer_tax=True)
-                balances.clear()
-                balances.update({aid: amount / nominal_factor for aid, amount in nominal_balances.items()})
-                created_mortgages.update(set(mortgage_balances) - mortgages_before_event)
-                event_capital_gains += he_result.taxable_gain / nominal_factor
-                housing_shortfall += he_result.funding_shortfall / nominal_factor
-                if he_result.event_type != "none":
-                    destination = he.goes_to_account or "joint_brokerage"
-                    if he_result.sale_proceeds > 0 and destination in run_accounts and run_accounts[destination].tax_treatment == "taxable":
-                        cost_basis.set_basis(destination, cost_basis.get_basis(destination) + he_result.sale_proceeds / nominal_factor)
-                    funding = he.funding_account or "joint_brokerage"
-                    available = max(0.0, before_event.get(funding, 0.0) + (he_result.sale_proceeds if funding == destination else 0.0)) / nominal_factor
-                    paid = min(available, he_result.purchase_funding / nominal_factor)
-                    if paid > 0:
-                        used_basis = cost_basis.debit_basis(funding, cost_basis.get_basis(funding) * paid / available)
-                        if run_accounts[funding].account_type not in {"checking", "cash", "savings", "money_market"}:
-                            event_capital_gains += paid - used_basis
-                    property_id = he.property_id or f"property_{he.id}"
-                    if he.purchase_price > 0 and property_id not in run_accounts:
-                        run_accounts[property_id] = Account(property_id, "Purchased property", "real_estate", "taxable", 0.0, liquid=False)
-                    cost_basis.set_basis(property_id,
-                        (nominal_event.purchase_price + nominal_event.purchase_costs) / nominal_factor if he.purchase_price > 0 else 0.0)
-            # Newly originated loans make their first payments in the purchase year,
-            # without amortizing existing loans or charging living expenses twice.
-            if created_mortgages:
-                new_balances = {aid: mortgage_balances[aid] for aid in created_mortgages}
-                new_terms = {aid: event_mortgage_terms[aid] for aid in created_mortgages if aid in event_mortgage_terms}
-                new_expenses = self.calculate_annual_expenses(year, scenario_name, mortgage_balances=new_balances, event_mortgage_terms=new_terms)
-                for aid in created_mortgages:
-                    key = f"Mortgage - {aid}"
-                    payment = new_expenses["by_category"].get(key, 0.0)
-                    active_payment = monetary_policy.adjust_for_inflation(payment, year)
-                    annual_expenses += active_payment
-                    planned_spending += active_payment
-                    actual_by_expense["__new_mortgage:" + aid] = active_payment
-                    expense_data["by_category"][key] = expense_data["by_category"].get(key, 0.0) + active_payment
-                mortgage_balances.update(new_balances)
-                for field in ("mortgage_interest", "ca_mortgage_interest", "rental_interest"):
-                    expense_data[field] += new_expenses.get(field, 0.0)
-            if housing_shortfall > 1 and out_of_savings_year is None:
-                out_of_savings_year = year
+            if has_windfalls:
+                for windfall in self.scenario.windfalls:
+                    if windfall.date.year != year:
+                        continue
+                    t_aid = windfall.goes_to_account
+                    if not t_aid or t_aid not in balances:
+                        continue
+                    amount = windfall.amount * adj_factor
+                    if windfall.source_account:
+                        s_aid = windfall.source_account
+                        avail = max(0.0, balances.get(s_aid, 0.0))
+                        amount = min(amount, avail)
+                        basis_moved = cost_basis.debit_basis(s_aid, cost_basis.get_basis(s_aid, 0.0) * amount / avail) if avail else 0.0
+                        balances[s_aid] -= amount
+                    else:
+                        basis_moved = amount
+                    balances[t_aid] += amount
+                    if run_accounts[t_aid].tax_treatment == "taxable":
+                        cost_basis.set_basis(t_aid, cost_basis.get_basis(t_aid, 0.0) + basis_moved)
+                    taxable = windfall.taxable_amount
+                    if taxable is None:
+                        taxable = windfall.amount if windfall.is_taxable and not windfall.source_account else 0.0
+                    taxable *= adj_factor
+                    if windfall.wage_owner:
+                        wage_events[windfall.wage_owner] = wage_events.get(windfall.wage_owner, 0.0) + taxable
+                    if windfall.taxable_kind == "capital_gains":
+                        event_capital_gains += taxable
+                    else:
+                        event_ordinary += taxable
 
-            outcome_tolerance = monetary_policy.adjust_for_inflation(1.0, year, inflation_rate)
+            # Housing events
+            housing_shortfall = 0.0
+            if has_housing_events:
+                created_mortgages = set()
+                for he in self.scenario.housing_events:
+                    mortgages_before_event = set(mortgage_balances)
+                    nominal_event = replace(
+                        he,
+                        **{
+                            key: getattr(he, key) * inf_factor
+                            for key in (
+                                "sale_price",
+                                "purchase_price",
+                                "down_payment",
+                                "mortgage_amount",
+                                "selling_costs",
+                                "purchase_costs",
+                            )
+                        },
+                    )
+                    nominal_balances = {aid: amount * nominal_factor for aid, amount in balances.items()}
+                    before_event = dict(nominal_balances)
+                    he_result = process_housing_event(
+                        nominal_event,
+                        year,
+                        nominal_balances,
+                        mortgage_balances,
+                        cost_basis=cost_basis.get_basis(he.property_id or "real_estate", 0.0) * nominal_factor,
+                        filing_status=filing_status.value,
+                        state=self.scenario.state,
+                        mortgage_property_map=mortgage_property_map,
+                        event_mortgage_terms=event_mortgage_terms,
+                        defer_tax=True,
+                    )
+                    balances = {aid: amount / nominal_factor for aid, amount in nominal_balances.items()}
+                    created_mortgages.update(set(mortgage_balances) - mortgages_before_event)
+                    event_capital_gains += he_result.taxable_gain / nominal_factor
+                    housing_shortfall += he_result.funding_shortfall / nominal_factor
+                    if he_result.event_type != "none":
+                        destination = he.goes_to_account or "joint_brokerage"
+                        if he_result.sale_proceeds > 0 and destination in run_accounts and run_accounts[destination].tax_treatment == "taxable":
+                            cost_basis.set_basis(destination, cost_basis.get_basis(destination) + he_result.sale_proceeds / nominal_factor)
+                        funding = he.funding_account or "joint_brokerage"
+                        available = max(0.0, before_event.get(funding, 0.0) + (he_result.sale_proceeds if funding == destination else 0.0)) / nominal_factor
+                        paid = min(available, he_result.purchase_funding / nominal_factor)
+                        if paid > 0:
+                            used_basis = cost_basis.debit_basis(funding, cost_basis.get_basis(funding) * paid / available)
+                            if run_accounts[funding].account_type not in {"checking", "cash", "savings", "money_market"}:
+                                event_capital_gains += paid - used_basis
+                        property_id = he.property_id or f"property_{he.id}"
+                        if he.purchase_price > 0 and property_id not in run_accounts:
+                            run_accounts[property_id] = Account(property_id, "Purchased property", "real_estate", "taxable", 0.0, liquid=False)
+                        cost_basis.set_basis(
+                            property_id,
+                            (nominal_event.purchase_price + nominal_event.purchase_costs) / nominal_factor if he.purchase_price > 0 else 0.0,
+                        )
+                if created_mortgages:
+                    new_balances = {aid: mortgage_balances[aid] for aid in created_mortgages}
+                    new_terms = {aid: event_mortgage_terms[aid] for aid in created_mortgages if aid in event_mortgage_terms}
+                    new_expenses = self.calculate_annual_expenses(year, scenario_name, mortgage_balances=new_balances, event_mortgage_terms=new_terms)
+                    for aid in created_mortgages:
+                        key = f"Mortgage - {aid}"
+                        payment = new_expenses["by_category"].get(key, 0.0)
+                        active_payment = payment * adj_factor
+                        annual_expenses += active_payment
+                        planned_spending += active_payment
+                        actual_by_expense["__new_mortgage:" + aid] = active_payment
+                        if collect_projections:
+                            expense_data["by_category"][key] = expense_data["by_category"].get(key, 0.0) + active_payment
+                    mortgage_balances.update(new_balances)
+                    for field in ("mortgage_interest", "ca_mortgage_interest", "rental_interest"):
+                        expense_data[field] += new_expenses.get(field, 0.0)
+                if housing_shortfall > 1 and out_of_savings_year is None:
+                    out_of_savings_year = year
+
+            outcome_tolerance = adj_factor
             if spending_cut > outcome_tolerance:
                 years_with_spending_cuts += 1
-                maximum_spending_cut_fraction = max(maximum_spending_cut_fraction, spending_cut / planned_spending)
+                frac = spending_cut / planned_spending
+                if frac > maximum_spending_cut_fraction:
+                    maximum_spending_cut_fraction = frac
 
-            # --- Step 5: Withdrawals with tax gross-up (fixed point) ---
-            # Withdrawals must fund expenses AND taxes.  Taxes depend on
-            # the income the withdrawals create (ordinary income, capital
-            # gains, taxable SS), so the required withdrawal is a fixed
-            # point:  needed = expenses + taxes - income.
-            #
-            # The ACA subsidy also depends on withdrawal income (MAGI) and
-            # taxable SS depends on provisional income, so both are
-            # recomputed each pass.  Simple iteration converges because the
-            # marginal tax rate on withdrawals is < 100% (monotone
-            # contraction); typically 2-4 passes.
-            #
-            # Trials run against COPIES of balances/basis so the fixed point
-            # is computed without mutating real state; the withdrawal
-            # executes exactly once after convergence.
+            # Fixed-point withdrawal / tax gross-up
             trial_needed = 0.0
-            trial_magi = annual_income - investment_cash + investment_ordinary + investment_qualified + investment_capital_gains  # withdrawal-inclusive MAGI
+            trial_magi = annual_income - investment_cash + investment_ordinary + investment_qualified + investment_capital_gains
             converged = False
             taxes = 0.0
             aca_subsidy = 0.0
             new_needed = 0.0
             tax_ordinary_nominal = 0.0
             tax_cg_nominal = 0.0
-            active_owners = {owner for owner, retired in (("primary", primary_retired), ("spouse", spouse_retired)) if not retired}
+
             ages = {"primary": primary_age, "spouse": spouse_age}
-            wages_for_tax = {owner: monetary_policy.to_nominal_for_tax(monetary_policy.adjust_for_inflation(value, year), year) for owner, value in income_data.get("wages_by_owner", {}).items()}
-            for owner, value in wage_events.items():
-                wages_for_tax[owner] = wages_for_tax.get(owner, 0.0) + monetary_policy.to_nominal_for_tax(value, year)
-            wages_active = {owner: monetary_policy.adjust_for_inflation(value, year) for owner, value in income_data.get("wages_by_owner", {}).items()}
-            cap_factor = monetary_policy.inflation_factor(year) if self.scenario.monetary_convention == MonetaryConvention.REAL else 1.0
-            tax_options = dict(self.scenario.tax_inputs.get(year, {}))
-            for key in ("salt_paid", "charitable_deductions", "mortgage_interest", "ca_mortgage_interest", "ca_property_tax", "ca_income_adjustment"):
-                if key in tax_options:
-                    tax_options[key] = monetary_policy.to_nominal_for_tax(tax_options[key], year)
-            qualified_giving = sum(actual_by_expense.get(e.id, 0.0) for e in self.scenario.expenses if e.tax_deductible and e.category == "charity")
-            tax_options.setdefault("charitable_deductions", monetary_policy.to_nominal_for_tax(qualified_giving, year))
-            tax_options.setdefault("mortgage_interest", monetary_policy.to_nominal_for_tax(monetary_policy.adjust_for_inflation(expense_data.get("mortgage_interest", 0.0), year), year))
-            tax_options.setdefault("ca_mortgage_interest", monetary_policy.to_nominal_for_tax(monetary_policy.adjust_for_inflation(expense_data.get("ca_mortgage_interest", 0.0), year), year))
+            wages_raw = income_data.get("wages_by_owner", {})
+            wages_active = {owner: val * adj_factor for owner, val in wages_raw.items()}
+            wages_for_tax = {owner: val * adj_factor * nominal_factor for owner, val in wages_raw.items()}
+            for owner, val in wage_events.items():
+                wages_for_tax[owner] = wages_for_tax.get(owner, 0.0) + val * nominal_factor
+            cap_factor = inf_factor if not is_nom else 1.0
+
+            raw_tax_in = self.scenario.tax_inputs.get(year)
+            if raw_tax_in:
+                tax_options = dict(raw_tax_in)
+                for key in (
+                    "salt_paid",
+                    "charitable_deductions",
+                    "mortgage_interest",
+                    "ca_mortgage_interest",
+                    "ca_property_tax",
+                    "ca_income_adjustment",
+                ):
+                    if key in tax_options:
+                        tax_options[key] = tax_options[key] * nominal_factor
+                base_ca_adj = tax_options.pop("ca_income_adjustment", 0.0)
+            else:
+                tax_options = {}
+                base_ca_adj = 0.0
+            if "charitable_deductions" not in tax_options:
+                q_giving = (
+                    sum(actual_by_expense.get(eid, 0.0) for eid in charity_deductible_ids)
+                    if charity_deductible_ids
+                    else 0.0
+                )
+                tax_options["charitable_deductions"] = q_giving * nominal_factor
+            if "mortgage_interest" not in tax_options:
+                tax_options["mortgage_interest"] = expense_data.get("mortgage_interest", 0.0) * adj_factor * nominal_factor
+            if "ca_mortgage_interest" not in tax_options:
+                tax_options["ca_mortgage_interest"] = expense_data.get("ca_mortgage_interest", 0.0) * adj_factor * nominal_factor
+
             subsidy_used = 0.0
             pretax_deduction = hsa_deduction = ira_deduction = 0.0
             withdrawal_engine.contribution_filing_status = filing_status.value
             withdrawal_engine.contribution_inflation = inflation_rate
-            # Employer HSA deposits are asset funding, not employee spending or
-            # a second federal deduction. Credit them once, before tax previews.
+
+            # Employer HSA deposits
             employer_hsa = {"primary": 0.0, "spouse": 0.0}
             employer_hsa_by_account = {}
-            hsa_service = ContributionPolicy(self.contribution_policy, filing_status.value,
-                                             self.rules, inflation_rate)
-            for owner, facts in self.contribution_policy.get("owners", {}).items():
-                nominal_amount = facts.get("hsa_employer_contribution_by_year", {}).get(year, 0.0)
-                if nominal_amount <= 0:
-                    continue
-                destinations = [a for a in self.accounts.values() if a.account_type == "hsa" and (a.owner or "primary").lower() == owner]
-                if not destinations:
-                    raise ValueError(f"contribution_policy.owners.{owner}: employer HSA deposits require an owned HSA account")
-                decision = hsa_service.limit_for("hsa", owner, year, ages.get(owner, 0),
-                    employer_hsa_contributions_nominal_by_owner=employer_hsa,
-                    ages_by_owner=ages)
-                run_warnings.extend(decision.warnings)
-                if decision.warnings:
-                    continue
-                if nominal_amount > decision.allowed_additional_nominal + 0.01:
-                    raise ValueError(f"contribution_policy.owners.{owner}: employer HSA deposit exceeds eligible annual limit for {year}")
-                destination = sorted(destinations, key=lambda a: (a.contribution_priority or 999999, a.id))[0]
-                employer_hsa[owner] = nominal_amount
-                active_amount = monetary_policy.from_nominal_after_tax(nominal_amount, year)
-                balances[destination.id] += active_amount
-                employer_hsa_by_account[destination.id] = active_amount
+            if has_employer_hsa:
+                hsa_service = ContributionPolicy(
+                    self.contribution_policy, filing_status.value, self.rules, inflation_rate
+                )
+                for owner, facts in self.contribution_policy.get("owners", {}).items():
+                    nom_amt = facts.get("hsa_employer_contribution_by_year", {}).get(year, 0.0)
+                    if nom_amt <= 0:
+                        continue
+                    destinations = [
+                        a for a in self.accounts.values()
+                        if a.account_type == "hsa" and (a.owner or "primary").lower() == owner
+                    ]
+                    if not destinations:
+                        raise ValueError(
+                            f"contribution_policy.owners.{owner}: employer HSA deposits require an owned HSA account"
+                        )
+                    decision = hsa_service.limit_for(
+                        "hsa",
+                        owner,
+                        year,
+                        ages.get(owner, 0),
+                        employer_hsa_contributions_nominal_by_owner=employer_hsa,
+                        ages_by_owner=ages,
+                    )
+                    run_warnings.extend(decision.warnings)
+                    if decision.warnings:
+                        continue
+                    if nom_amt > decision.allowed_additional_nominal + 0.01:
+                        raise ValueError(
+                            f"contribution_policy.owners.{owner}: employer HSA deposit exceeds eligible annual limit for {year}"
+                        )
+                    destination = sorted(destinations, key=lambda a: (a.contribution_priority or 999999, a.id))[0]
+                    employer_hsa[owner] = nom_amt
+                    active_amount = nom_amt / nominal_factor
+                    balances[destination.id] += active_amount
+                    employer_hsa_by_account[destination.id] = active_amount
             withdrawal_engine.employer_hsa_contributions = employer_hsa
-            employer_hsa_ca = monetary_policy.from_nominal_after_tax(sum(employer_hsa.values()), year)
+            employer_hsa_ca = (employer_hsa["primary"] + employer_hsa["spouse"]) / nominal_factor
+
+            # Precompute loop invariants outside the 40-pass fixed-point loop
+            med_net = (
+                sum(
+                    max(0.0, actual_by_expense.get(eid, 0.0) - funded_by_expense.get(eid, 0.0))
+                    for eid in medical_recurring_ids
+                )
+                if medical_recurring_ids
+                else 0.0
+            )
+            premium_base = annual_expenses if annual_expenses < med_net else med_net
+            loss_limit = (1500.0 if filing_status == FilingStatus.MFS else 3000.0) / nominal_factor
+            ss_nominal = ss_income * nominal_factor
+            inv_qual_nom = investment_qualified * nominal_factor
+            inv_ord_nom = investment_ordinary * nominal_factor
+            non_ss_active = non_ss_income * adj_factor
+            rental_int = expense_data.get("rental_interest", 0.0)
+            rmd_possible = has_pretax_accounts and (primary_age >= 70 or spouse_age >= 70)
+
             for _ in range(40):
                 old_tax = taxes
-                contribution_basis = dict(cost_basis.basis_by_account)
-                contribution_access = withdrawal_engine.access.snapshot()
-                preview = withdrawal_engine.contribute(dict(balances), max(0.0, annual_income - annual_expenses + subsidy_used - taxes), year, active_owners, ages, wages_active, cap_factor, monetary_policy.to_nominal_for_tax(trial_magi + ira_deduction, year))
-                cost_basis.basis_by_account.clear()
-                cost_basis.basis_by_account.update(contribution_basis)
-                withdrawal_engine.access.restore(contribution_access)
-                def employee_amount(aid, total):
-                    a = self.accounts[aid]
-                    if a.employer_match <= 0:
-                        return total
-                    uncapped = total / (1 + a.employer_match)
-                    return max(uncapped, total - a.employer_match * a.employer_match_limit) if a.employer_match_limit > 0 else uncapped
-                ira_deduction = sum(withdrawal_engine.last_contribution_deductions.values())
-                pretax_deduction = sum(employee_amount(aid, total) for aid, total in preview.items() if self.accounts[aid].tax_treatment == "pre_tax" and self.accounts[aid].account_type in {"401k", "trad_401k"}) + ira_deduction
-                hsa_deduction = sum(employee_amount(aid, total) for aid, total in preview.items() if self.accounts[aid].account_type == "hsa")
-                trial_balances = dict(balances)
-                basis_snapshot = dict(cost_basis.basis_by_account)
-                access_snapshot = withdrawal_engine.access.snapshot()
-                # Always execute (even at needed=0) so the forced RMD
-                # floor is part of the fixed point: RMDs are mandatory
-                # regardless of spending need, and their tax consequences
-                # must feed back into the required withdrawal.
-                trial_wd = withdrawal_engine.execute_withdrawals(
-                    trial_needed, trial_balances, year, primary_age,
-                    spouse_age, sale_date=date(year, 12, 31),
-                    owner_map=owner_map, access_date=date(year, 1, 1),
-                )
-                # Undo trial basis mutation
-                cost_basis.basis_by_account.clear()
-                cost_basis.basis_by_account.update(basis_snapshot)
-                withdrawal_engine.access.restore(access_snapshot)
+                avail_for_contrib = annual_income - annual_expenses + subsidy_used - taxes
+                if has_contrib_accounts and avail_for_contrib > 0.0:
+                    contribution_basis = cost_basis.basis_by_account.copy()
+                    contribution_access = withdrawal_engine.access.snapshot()
+                    preview = withdrawal_engine.contribute(
+                        balances.copy(),
+                        avail_for_contrib,
+                        year,
+                        active_owners,
+                        ages,
+                        wages_active,
+                        cap_factor,
+                        (trial_magi + ira_deduction) * nominal_factor,
+                    )
+                    cost_basis.basis_by_account = contribution_basis
+                    withdrawal_engine.access.restore(contribution_access)
+                    ira_deduction = sum(withdrawal_engine.last_contribution_deductions.values())
+                    pretax_deduction = (
+                        sum(
+                            employee_amount(aid, total)
+                            for aid, total in preview.items()
+                            if run_accounts[aid].tax_treatment == "pre_tax"
+                            and run_accounts[aid].account_type in {"401k", "trad_401k"}
+                        )
+                        + ira_deduction
+                    )
+                    hsa_deduction = sum(
+                        employee_amount(aid, total)
+                        for aid, total in preview.items()
+                        if run_accounts[aid].account_type == "hsa"
+                    )
+                else:
+                    withdrawal_engine.last_contribution_deductions = {}
+                    withdrawal_engine.last_contribution_warnings = []
+                    ira_deduction = pretax_deduction = hsa_deduction = 0.0
 
-                # ACA subsidy on trial withdrawal-inclusive MAGI.  The
-                # subsidy can only offset the healthcare premium (the
-                # ACA-eligible medical spend), not every expense — a
-                # household's out-of-pocket is never reduced below
-                # expenses minus the premium it actually replaces.
+                if trial_needed > 0.0 or rmd_possible:
+                    trial_balances = balances.copy()
+                    basis_snapshot = cost_basis.basis_by_account.copy()
+                    access_snapshot = withdrawal_engine.access.snapshot()
+                    trial_wd = withdrawal_engine.execute_withdrawals(
+                        trial_needed,
+                        trial_balances,
+                        year,
+                        primary_age,
+                        spouse_age,
+                        sale_date=sale_date_end,
+                        owner_map=owner_map,
+                        access_date=access_date_start,
+                    )
+                    cost_basis.basis_by_account = basis_snapshot
+                    withdrawal_engine.access.restore(access_snapshot)
+                else:
+                    trial_wd = ()
+
                 if aca_family_size > 0:
-                    aca_subsidy = monetary_policy.from_nominal_after_tax(tax_law_aca(
-                        monetary_policy.to_nominal_for_tax(trial_magi, year),
-                        aca_family_size, law, self.scenario.state), year)
-                premium_base = min(annual_expenses, sum(max(0.0, actual_by_expense.get(e.id, 0.0) - funded_by_expense.get(e.id, 0.0)) for e in self.scenario.expenses if e.category == "medical" and not e.is_one_time))
-                subsidy_used = min(aca_subsidy, premium_base)
-                expenses_after_subsidy = max(
-                    0.0, annual_expenses - subsidy_used)
+                    aca_subsidy = tax_law_aca(trial_magi * nominal_factor, aca_family_size, law, self.scenario.state) / nominal_factor
+                subsidy_used = aca_subsidy if aca_subsidy < premium_base else premium_base
+                expenses_after_subsidy = annual_expenses - subsidy_used
+                if expenses_after_subsidy < 0.0:
+                    expenses_after_subsidy = 0.0
 
-                # --- Build TaxableIncome from trial withdrawals ---
-                # SS taxable portion (income BEFORE SS was added, but
-                # INCLUDING withdrawal income — provisional income in
-                # retirement is driven by withdrawals).
-                withdrawal_ordinary = sum(
-                    w.taxable_amount for w in trial_wd
-                    if w.tax_treatment == "ordinary")
-                withdrawal_cg = sum(
-                    w.capital_gain for w in trial_wd
-                    if w.tax_treatment == "capital_gains")
-                tax_free = sum(
-                    w.amount for w in trial_wd
-                    if w.tax_treatment == "tax_free")
+                withdrawal_ordinary = withdrawal_cg = tax_free = 0.0
+                for w in trial_wd:
+                    tt = w.tax_treatment
+                    if tt == "ordinary":
+                        withdrawal_ordinary += w.taxable_amount
+                    elif tt == "capital_gains":
+                        withdrawal_cg += w.capital_gain
+                    elif tt == "tax_free":
+                        tax_free += w.amount
 
-                non_ss_income = income_data["total"]  # wages + other non-SS income
-                # Provisional income for SS taxation includes capital
-                # gains; ordinary income does not.  Non-SS base-year
-                # income inflates in NOMINAL mode (withdrawal/conversion
-                # flows are already year-of dollars).
-                if (self.scenario.monetary_convention
-                        == MonetaryConvention.NOMINAL):
-                    inflate = ((1.0 + inflation_rate)
-                               ** (year - self.start_year))
-                    other_income = (non_ss_income * inflate + _roth_conversion_income + withdrawal_ordinary
-                                    + withdrawal_cg)
-                else:
-                    other_income = (non_ss_income + _roth_conversion_income
-                                    + withdrawal_ordinary + withdrawal_cg)
-                loss_limit = (1500 if filing_status == FilingStatus.MFS else 3000) / nominal_factor
-                allowed_capital_net = max(-loss_limit, withdrawal_cg + event_capital_gains)
-                other_income += investment_ordinary + investment_qualified + event_ordinary - pretax_deduction - hsa_deduction
-                other_income += allowed_capital_net - withdrawal_cg
-                taxable_ss = monetary_policy.from_nominal_after_tax(self.calculate_ss_taxable(
-                    monetary_policy.to_nominal_for_tax(ss_income, year),
-                    monetary_policy.to_nominal_for_tax(other_income, year)), year)
-
-                # Ordinary income = non-SS wages/withdrawals/conversions +
-                # taxable SS portion (capital gains stay separate).
-                # calculate_annual_income returns base-year dollars: in
-                # NOMINAL mode inflate the base-year components to
-                # year-of dollars (withdrawal/conversion flows are
-                # already year-of).
-                if (self.scenario.monetary_convention
-                        == MonetaryConvention.NOMINAL):
-                    inflate = ((1.0 + inflation_rate)
-                               ** (year - self.start_year))
-                    ordinary = (non_ss_income * inflate + _roth_conversion_income
-                                + withdrawal_ordinary + taxable_ss)
-                    capital_gains = withdrawal_cg
-                else:
-                    ordinary = (non_ss_income + _roth_conversion_income
-                                + withdrawal_ordinary + taxable_ss)
-                    capital_gains = withdrawal_cg
-
-                # Convert to nominal for tax calculation (tax brackets are
-                # always nominal; REAL-mode values convert, then back).
-                ordinary += event_ordinary + investment_ordinary
-                capital_gains += event_capital_gains
-                ordinary -= pretax_deduction + hsa_deduction + expense_data.get("rental_interest", 0.0)
-                tax_ordinary_nominal = monetary_policy.to_nominal_for_tax(
-                    ordinary, year, inflation_rate,
+                cg_sum = withdrawal_cg + event_capital_gains
+                allowed_capital_net = cg_sum if cg_sum > -loss_limit else -loss_limit
+                other_income = (
+                    non_ss_active
+                    + _roth_conversion_income
+                    + withdrawal_ordinary
+                    + investment_ordinary
+                    + investment_qualified
+                    + event_ordinary
+                    - pretax_deduction
+                    - hsa_deduction
+                    + allowed_capital_net
                 )
-                tax_cg_nominal = monetary_policy.to_nominal_for_tax(
-                    capital_gains, year, inflation_rate,
+                taxable_ss = self.calculate_ss_taxable(ss_nominal, other_income * nominal_factor) / nominal_factor
+
+                ordinary = (
+                    non_ss_active
+                    + _roth_conversion_income
+                    + withdrawal_ordinary
+                    + taxable_ss
+                    + event_ordinary
+                    + investment_ordinary
+                    - pretax_deduction
+                    - hsa_deduction
+                    - rental_int
                 )
-                tax_free_nominal = monetary_policy.to_nominal_for_tax(
-                    tax_free, year, inflation_rate,
-                )
+                capital_gains = cg_sum
+
+                tax_ordinary_nominal = ordinary * nominal_factor
+                tax_cg_nominal = capital_gains * nominal_factor
+                tax_free_nominal = tax_free * nominal_factor
                 taxable_income_for_tax = TaxableIncome(
                     ordinary=tax_ordinary_nominal,
                     capital_gains=tax_cg_nominal,
-                    qualified_dividends=monetary_policy.to_nominal_for_tax(investment_qualified, year),
-                    investment_ordinary=monetary_policy.to_nominal_for_tax(investment_ordinary, year),
+                    qualified_dividends=inv_qual_nom,
+                    investment_ordinary=inv_ord_nom,
                     tax_free=tax_free_nominal,
-                    total=(tax_ordinary_nominal + tax_cg_nominal
-                           + tax_free_nominal + monetary_policy.to_nominal_for_tax(investment_qualified, year)),
+                    total=tax_ordinary_nominal + tax_cg_nominal + tax_free_nominal + inv_qual_nom,
                 )
-                # Child Tax Credit: dependents under 17
-                num_children = sum(
-                    1 for dep in self.scenario.dependents
-                    if 0 <= year - dep.birth_date.year < 17)
                 taxes_nominal = self.calculate_taxes(
-                    year, taxable_income_for_tax, scenario_name,
+                    year,
+                    taxable_income_for_tax,
+                    scenario_name,
                     filing_status=filing_status,
                     inflation_rate=inflation_rate,
                     years_from_base=years_from_base,
                     num_children=num_children,
                     wages_by_owner=wages_for_tax,
-                    **{**tax_options, "ca_income_adjustment": tax_options.get("ca_income_adjustment", 0.0) + monetary_policy.to_nominal_for_tax(hsa_deduction + employer_hsa_ca - taxable_ss, year)})
-                # Convert tax back to the active convention (NIIT is already
-                # included in calculate_taxes() via tax_law)
-                taxes = monetary_policy.from_nominal_after_tax(
-                    taxes_nominal, year, inflation_rate,
+                    ca_income_adjustment=base_ca_adj + (hsa_deduction + employer_hsa_ca - taxable_ss) * nominal_factor,
+                    **tax_options,
+                )
+                taxes = taxes_nominal / nominal_factor
+
+                trial_magi = (
+                    annual_income
+                    - investment_cash
+                    + investment_ordinary
+                    + investment_qualified
+                    + withdrawal_ordinary
+                    + allowed_capital_net
+                    + _roth_conversion_income
+                    + event_ordinary
+                    - pretax_deduction
+                    - hsa_deduction
                 )
 
-                # Withdrawal-inclusive MAGI for the next ACA pass
-                trial_magi = (annual_income - investment_cash + investment_ordinary + investment_qualified + withdrawal_ordinary
-                              + allowed_capital_net + _roth_conversion_income + event_ordinary - pretax_deduction - hsa_deduction)
-
-                new_needed = max(0.0, expenses_after_subsidy + taxes
-                                 - annual_income)
-                if abs(new_needed - trial_needed) <= max(0.05, abs(trial_needed) * 1e-6) and abs(taxes - old_tax) <= 0.05:
+                new_needed = expenses_after_subsidy + taxes - annual_income
+                if new_needed < 0.0:
+                    new_needed = 0.0
+                tol = abs(trial_needed) * 1e-6
+                if tol < 0.05:
+                    tol = 0.05
+                if abs(new_needed - trial_needed) <= tol and abs(taxes - old_tax) <= 0.05:
                     converged = True
                     break
                 trial_needed = new_needed
 
             run_warnings.extend(withdrawal_engine.last_contribution_warnings)
             if not converged:
-                # Safety net (marginal rates < 100% make this rare):
-                # damped average of the last two iterates.
-                trial_needed = (trial_needed + new_needed) / 2.0
+                trial_needed = (trial_needed + new_needed) * 0.5
 
-            # Diagnose restrictions against remaining economic capital, before
-            # executing the final draw. Shared Roth principal is consumed once.
-            capacity_basis = dict(cost_basis.basis_by_account)
-            capacity_access = withdrawal_engine.access.snapshot()
-            economic_capacity = sum(max(0.0, balances.get(aid, 0.0)) for aid, a in run_accounts.items()
-                if a.liquid and a.account_type not in {"real_estate", "vehicle", "529"})
-            capacity_draws = withdrawal_engine.execute_withdrawals(
-                economic_capacity, dict(balances), year, primary_age, spouse_age,
-                sale_date=date(year, 12, 31), owner_map=owner_map, access_date=date(year, 1, 1))
-            accessible_capacity = sum(w.amount for w in capacity_draws if w.tax_treatment != "rmd_reinvested")
-            cost_basis.basis_by_account.clear()
-            cost_basis.basis_by_account.update(capacity_basis)
-            withdrawal_engine.access.restore(capacity_access)
-            restricted_capacity = max(0.0, economic_capacity - accessible_capacity)
-
-            # Execute exactly once on real balances at the converged amount
             needed = trial_needed
-            if needed >= 0:
-                withdrawals = withdrawal_engine.execute_withdrawals(
-                    needed, balances, year, primary_age, spouse_age,
-                    sale_date=date(year, 12, 31),
-                    owner_map=owner_map, access_date=date(year, 1, 1),
+            if collect_projections:
+                capacity_basis = cost_basis.basis_by_account.copy()
+                capacity_access = withdrawal_engine.access.snapshot()
+                economic_capacity = sum(
+                    balances.get(aid, 0.0)
+                    for aid in liquid_economic_ids
+                    if balances.get(aid, 0.0) > 0.0
+                )
+                capacity_draws = withdrawal_engine.execute_withdrawals(
+                    economic_capacity,
+                    balances.copy(),
+                    year,
+                    primary_age,
+                    spouse_age,
+                    sale_date=sale_date_end,
+                    owner_map=owner_map,
+                    access_date=access_date_start,
+                )
+                accessible_capacity = sum(
+                    w.amount for w in capacity_draws if w.tax_treatment != "rmd_reinvested"
+                )
+                cost_basis.basis_by_account = capacity_basis
+                withdrawal_engine.access.restore(capacity_access)
+                restricted_capacity = max(0.0, economic_capacity - accessible_capacity)
+                withdrawals = (
+                    withdrawal_engine.execute_withdrawals(
+                        needed,
+                        balances,
+                        year,
+                        primary_age,
+                        spouse_age,
+                        sale_date=sale_date_end,
+                        owner_map=owner_map,
+                        access_date=access_date_start,
+                    )
+                    if (needed > 0.0 or rmd_possible)
+                    else ()
                 )
             else:
-                withdrawals = []
+                if needed > 0.0:
+                    pre_balances = balances.copy()
+                    pre_basis = cost_basis.basis_by_account.copy()
+                    pre_access = withdrawal_engine.access.snapshot()
+                    withdrawals = withdrawal_engine.execute_withdrawals(
+                        needed,
+                        balances,
+                        year,
+                        primary_age,
+                        spouse_age,
+                        sale_date=sale_date_end,
+                        owner_map=owner_map,
+                        access_date=access_date_start,
+                    )
+                elif rmd_possible:
+                    pre_balances = pre_basis = pre_access = None
+                    withdrawals = withdrawal_engine.execute_withdrawals(
+                        needed,
+                        balances,
+                        year,
+                        primary_age,
+                        spouse_age,
+                        sale_date=sale_date_end,
+                        owner_map=owner_map,
+                        access_date=access_date_start,
+                    )
+                else:
+                    pre_balances = pre_basis = pre_access = None
+                    withdrawals = ()
 
-            # If withdrawals could not fully cover the required amount
-            # (illiquid assets remain, e.g. real estate), the household is
-            # out of savings even though net worth may still be positive.
-            covered = sum(w.amount if w.tax_treatment != "rmd_reinvested" else -w.amount for w in withdrawals)
-            if (covered < needed - 1.0
-                    and out_of_savings_year is None):
+            covered = 0.0
+            for w in withdrawals:
+                covered += -w.amount if w.tax_treatment == "rmd_reinvested" else w.amount
+            if covered < needed - 1.0 and out_of_savings_year is None:
                 out_of_savings_year = year
 
-            unfunded = max(0.0, needed - covered)
-            access_shortfall = min(unfunded, restricted_capacity)
-            depletion_shortfall = max(0.0, unfunded - restricted_capacity)
+            unfunded = needed - covered
+            if unfunded < 0.0:
+                unfunded = 0.0
+            if collect_projections:
+                access_shortfall = min(unfunded, restricted_capacity)
+                depletion_shortfall = max(0.0, unfunded - restricted_capacity)
+            elif unfunded > 0.0:
+                post_basis = cost_basis.basis_by_account
+                post_access = withdrawal_engine.access.snapshot()
+                cost_basis.basis_by_account = pre_basis
+                withdrawal_engine.access.restore(pre_access)
+                economic_capacity = sum(
+                    pre_balances.get(aid, 0.0)
+                    for aid in liquid_economic_ids
+                    if pre_balances.get(aid, 0.0) > 0.0
+                )
+                cap_draws = withdrawal_engine.execute_withdrawals(
+                    economic_capacity,
+                    pre_balances,
+                    year,
+                    primary_age,
+                    spouse_age,
+                    sale_date=sale_date_end,
+                    owner_map=owner_map,
+                    access_date=access_date_start,
+                )
+                accessible_capacity = sum(
+                    w.amount for w in cap_draws if w.tax_treatment != "rmd_reinvested"
+                )
+                cost_basis.basis_by_account = post_basis
+                withdrawal_engine.access.restore(post_access)
+                restricted_capacity = max(0.0, economic_capacity - accessible_capacity)
+                access_shortfall = unfunded if unfunded < restricted_capacity else restricted_capacity
+                depletion_shortfall = max(0.0, unfunded - restricted_capacity)
+            else:
+                access_shortfall = 0.0
+                depletion_shortfall = 0.0
+
             if access_shortfall > outcome_tolerance and access_shortfall_year is None:
                 access_shortfall_year = year
             if (depletion_shortfall > outcome_tolerance or housing_shortfall > outcome_tolerance) and portfolio_depletion_year is None:
@@ -2448,74 +3140,72 @@ class RetirementPlanner:
 
             annual_outcomes = outcome_tracker.observe(
                 year, unfunded, access_shortfall, depletion_shortfall,
-                housing_shortfall, spending_cut, outcome_tolerance)
+                housing_shortfall, spending_cut, outcome_tolerance,
+            )
 
             total_taxes += taxes
             total_aca_subsidy += subsidy_used
             total_aca_subsidy_estimate += aca_subsidy
 
-            # Record this year's MAGI for future IRMAA lookback
-            # (MAGI is always nominal for IRS purposes)
-            magi = tax_ordinary_nominal + max(-1500 if filing_status == FilingStatus.MFS else -3000, tax_cg_nominal) + monetary_policy.to_nominal_for_tax(investment_qualified, year)
+            cap_loss_nom = -1500.0 if filing_status == FilingStatus.MFS else -3000.0
+            magi = tax_ordinary_nominal + (tax_cg_nominal if tax_cg_nominal > cap_loss_nom else cap_loss_nom) + inv_qual_nom
             magi_history[year] = magi
 
-            # --- Step 7c: Allocate surplus savings into accounts ---
-            # Savings = income - expenses - taxes.  Distribute by account
-            # contribution priority (401k → HSA → Roth → brokerage …).
-            # Only while at least one person is still working.
+            # Surplus savings
             contribs = {}
-            available_savings = max(0.0, annual_income - expenses_after_subsidy - taxes)
-            if available_savings > 0:
-                contribs = withdrawal_engine.contribute(balances, available_savings, year, active_owners, ages, wages_active, cap_factor, monetary_policy.to_nominal_for_tax(trial_magi + ira_deduction, year))
-                total_contributions += sum(contribs.values())
-                run_warnings.extend(withdrawal_engine.last_contribution_warnings)
-                employee_spent = sum(employee_amount(aid, total) for aid, total in contribs.items())
-                leftover = max(0.0, available_savings - employee_spent)
-                if leftover:
+            available_savings = annual_income - expenses_after_subsidy - taxes
+            if available_savings > 0.0:
+                if has_contrib_accounts:
+                    contribs = withdrawal_engine.contribute(
+                        balances,
+                        available_savings,
+                        year,
+                        active_owners,
+                        ages,
+                        wages_active,
+                        cap_factor,
+                        (trial_magi + ira_deduction) * nominal_factor,
+                    )
+                    total_contributions += sum(contribs.values())
+                    run_warnings.extend(withdrawal_engine.last_contribution_warnings)
+                    employee_spent = sum(employee_amount(aid, total) for aid, total in contribs.items())
+                else:
+                    withdrawal_engine.last_contribution_deductions = {}
+                    withdrawal_engine.last_contribution_warnings = []
+                    employee_spent = 0.0
+                leftover = available_savings - employee_spent
+                if leftover > 0.0:
                     balances[surplus_destination] += leftover
-                    cost_basis.set_basis(surplus_destination, cost_basis.get_basis(surplus_destination, 0.0) + leftover)
+                    cost_basis.set_basis(
+                        surplus_destination, cost_basis.get_basis(surplus_destination, 0.0) + leftover
+                    )
+            else:
+                withdrawal_engine.last_contribution_deductions = {}
+                withdrawal_engine.last_contribution_warnings = []
 
-            # --- Step 9: Track net worth ---
-            total_assets = sum(b for b in balances.values() if b > 0)
-            total_liabs = sum(abs(b) for b in balances.values() if b < 0)
-            total_liabs += sum(
-                b / nominal_factor for b in mortgage_balances.values() if b > 0)
+            # Track net worth
+            total_assets = 0.0
+            total_liabs = 0.0
+            for b in balances.values():
+                if b > 0.0:
+                    total_assets += b
+                elif b < 0.0:
+                    total_liabs -= b
+            if mortgage_balances:
+                for b in mortgage_balances.values():
+                    if b > 0.0:
+                        total_liabs += b / nominal_factor
             net_worth = total_assets - total_liabs
-            # Track per-age net worth for every run, not just stochastic.
-            # The Monte Carlo simulator aggregates this into per-year
-            # percentile bands for the fan chart, and the stochastic
-            # mortality path also uses it for the age-indexed distribution.
             net_worth_by_year[primary_age] = net_worth
 
-            # --- Estate tax (second death only, R8) ---
-            # Assessed once at the second configured death year. The
-            # first-death spousal transfer does not trigger estate tax.
-            # Equal death years use the combined/MFJ estate convention;
-            # otherwise the survivor's estate is single.
+            # Estate tax (second death only)
             year_estate_tax = 0.0
             if snap.estate_event and total_estate_tax == 0.0:
-                estate_filing = (
-                    FilingStatus.MFJ if snap.first_death_year is None
-                    else FilingStatus.SINGLE)
-                estate_nominal = monetary_policy.to_nominal_for_tax(
-                    net_worth, year, inflation_rate)
-                estate_tax_nominal = tax_law_estate(
-                    estate_nominal, law, estate_filing)
-                year_estate_tax = monetary_policy.from_nominal_after_tax(
-                    estate_tax_nominal, year, inflation_rate)
+                estate_filing = FilingStatus.MFJ if snap.first_death_year is None else FilingStatus.SINGLE
+                estate_nominal = net_worth * nominal_factor
+                estate_tax_nominal = tax_law_estate(estate_nominal, law, estate_filing)
+                year_estate_tax = estate_tax_nominal / nominal_factor
                 total_estate_tax = year_estate_tax
-
-            # Shared projection-state boundary. The legacy result contract
-            # remains unchanged while yearly data becomes inspectable.
-            yearly_state.income = income_data
-            yearly_state.expenses = expense_data
-            yearly_state.withdrawals = withdrawals
-            yearly_state.taxes = taxes
-            yearly_state.healthcare = {
-                "aca_subsidy": aca_subsidy,
-                "irmaa": irmaa_amount,
-            }
-            yearly_state.events.append({"type": "year_complete"})
 
             if projections is not None:
                 projections.append({
@@ -2523,7 +3213,11 @@ class RetirementPlanner:
                     "primary_age": primary_age,
                     "spouse_age": spouse_age,
                     "income": annual_income,
-                    "income_by_source": {**{k: monetary_policy.adjust_for_inflation(v, year) for k, v in income_data["by_source"].items()}, **({"Social Security": ss_income} if ss_income > 0 else {}), **({"Cash investment distributions": investment_cash} if investment_cash > 0 else {})},
+                    "income_by_source": {
+                        **{k: v * adj_factor for k, v in income_data["by_source"].items()},
+                        **({"Social Security": ss_income} if ss_income > 0 else {}),
+                        **({"Cash investment distributions": investment_cash} if investment_cash > 0 else {}),
+                    },
                     "expenses_by_category": expense_data["by_category"],
                     "expenses_by_id": dict(actual_by_expense),
                     "planned_expenses": planned_spending,
@@ -2533,8 +3227,8 @@ class RetirementPlanner:
                     "investment_income": investment_ordinary + investment_qualified + investment_capital_gains,
                     "investment_cash_income": investment_cash,
                     "investment_income_by_account": investment_by_account,
-                    "qualified_dividends_nominal": monetary_policy.to_nominal_for_tax(investment_qualified, year),
-                    "capital_gain_distributions_nominal": monetary_policy.to_nominal_for_tax(investment_capital_gains, year),
+                    "qualified_dividends_nominal": inv_qual_nom,
+                    "capital_gain_distributions_nominal": investment_capital_gains * nominal_factor,
                     "magi_nominal": magi,
                     "input_readiness": self.input_readiness,
                     "rule_assumptions": self.rules.describe_year(year, fallback_inflation=inflation_rate),
@@ -2547,7 +3241,10 @@ class RetirementPlanner:
                     "restricted_spending_balance": restricted_capacity if access_assessed else None,
                     "access_shortfall": access_shortfall if access_assessed else None,
                     "portfolio_depletion_shortfall": depletion_shortfall,
-                    "withdrawals_by_account": {aid: sum(w.amount for w in withdrawals if w.account_id == aid and w.tax_treatment != "rmd_reinvested") for aid in balances},
+                    "withdrawals_by_account": {
+                        aid: sum(w.amount for w in withdrawals if w.account_id == aid and w.tax_treatment != "rmd_reinvested")
+                        for aid in balances
+                    },
                     "roth_conversion_schedule": withdrawal_engine.access.schedule(),
                     "taxable_basis_nominal": {aid: value * nominal_factor for aid, value in cost_basis.basis_by_account.items()},
                     "mortgage_balances_nominal": dict(mortgage_balances),
@@ -2568,7 +3265,6 @@ class RetirementPlanner:
                     "net_worth": net_worth,
                     "total_assets": total_assets,
                     "total_liabilities": total_liabs,
-                    # Survivor transition state (additive, KTD9)
                     "primary_alive": snap.primary_alive,
                     "spouse_alive": snap.spouse_alive,
                     "filing_status": snap.filing_status.value,
@@ -2582,40 +3278,42 @@ class RetirementPlanner:
             if net_worth > peak_nw:
                 peak_nw = net_worth
 
-            # Update portfolio peak for guardrails/withdrawal strategies
-            total_portfolio = self._liquid_portfolio(balances)
-            if total_portfolio > portfolio_peak:
-                portfolio_peak = total_portfolio
+            liq_end = sum(balances[aid] for aid in liquid_portfolio_ids if balances[aid] > 0.0)
+            if has_unalloc_cash and balances["_unallocated_cash"] > 0.0:
+                liq_end += balances["_unallocated_cash"]
+            if liq_end > portfolio_peak:
+                portfolio_peak = liq_end
 
             if net_worth <= 0 and out_of_savings_year is None:
                 out_of_savings_year = year
 
-        final_nw = (sum(balances.values())
-                    - sum(b / nominal_factor for b in mortgage_balances.values() if b > 0))
-        # Net of estate tax for success calculation
+        final_nw = sum(balances.values()) - (
+            sum(b / nominal_factor for b in mortgage_balances.values() if b > 0)
+            if mortgage_balances
+            else 0.0
+        )
         final_nw_after_estate = final_nw - total_estate_tax
-        success = (final_nw_after_estate > monetary_policy.adjust_for_inflation(self.scenario.legacy_goal, year)
-                   and out_of_savings_year is None)
+        legacy_goal_adj = monetary_policy.adjust_for_inflation(self.scenario.legacy_goal, year)
+        success = final_nw_after_estate > legacy_goal_adj and out_of_savings_year is None
 
-        # Single-household and stochastic paths do not emit the two-person
-        # estate event. Estimate terminal estate tax for the separate legacy
-        # goal, without changing historical cash-flow or success fields.
         legacy_estate_tax = total_estate_tax
         estate_tax_timing = "annual_projection"
         if not snap.estate_event:
             estate_filing = FilingStatus.MFJ if self.scenario.spouse is not None and snap.first_death_year is None else FilingStatus.SINGLE
             legacy_estate_tax = monetary_policy.from_nominal_after_tax(
-                tax_law_estate(monetary_policy.to_nominal_for_tax(final_nw, year), law, estate_filing), year)
+                tax_law_estate(monetary_policy.to_nominal_for_tax(final_nw, year), law, estate_filing), year
+            )
             estate_tax_timing = "terminal_estimate"
-        goal_outcomes = outcome_tracker.finish(
-            final_nw - legacy_estate_tax,
-            monetary_policy.adjust_for_inflation(self.scenario.legacy_goal, year))
-        goal_outcomes.update({"base_year": self.start_year, "final_year": year,
-                              "monetary_convention": self.scenario.monetary_convention.value,
-                              "legacy_target_base_year": self.scenario.legacy_goal,
-                              "final_wealth_after_estate": final_nw - legacy_estate_tax,
-                              "estate_tax": legacy_estate_tax,
-                              "estate_tax_timing": estate_tax_timing})
+        goal_outcomes = outcome_tracker.finish(final_nw - legacy_estate_tax, legacy_goal_adj)
+        goal_outcomes.update({
+            "base_year": self.start_year,
+            "final_year": year,
+            "monetary_convention": self.scenario.monetary_convention.value,
+            "legacy_target_base_year": self.scenario.legacy_goal,
+            "final_wealth_after_estate": final_nw - legacy_estate_tax,
+            "estate_tax": legacy_estate_tax,
+            "estate_tax_timing": estate_tax_timing,
+        })
         return {
             "success": success,
             "outcomes": goal_outcomes,

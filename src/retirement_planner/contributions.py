@@ -59,15 +59,29 @@ def _rounded_reduced_limit(base: float, magi: float, start: float, end: float) -
     return max(200.0, math.ceil((reduced - 1e-9) / 10.0) * 10.0)
 
 
+_STATUS_ALIASES = {
+    "mfj": "mfj", "MFJ": "mfj",
+    "single": "single", "SINGLE": "single",
+    "mfs": "mfs", "MFS": "mfs",
+    "hoh": "single", "HOH": "single",
+    "qss": "mfj", "QSS": "mfj",
+    "married_filing_jointly": "mfj", "married filing jointly": "mfj",
+    "qualifying_surviving_spouse": "mfj",
+    "head_of_household": "single", "head of household": "single",
+    "married_filing_separately": "mfs", "married filing separately": "mfs",
+}
+
+
+class _NormalizedPolicyDict(dict):
+    """Marker dict subclass produced exclusively by validate_contribution_policy."""
+
+
 def _status(value: str) -> str:
-    aliases = {
-        "married_filing_jointly": "mfj", "married filing jointly": "mfj",
-        "qualifying_surviving_spouse": "mfj", "qss": "mfj",
-        "single": "single", "head_of_household": "single",
-        "head of household": "single", "hoh": "single",
-        "married_filing_separately": "mfs", "married filing separately": "mfs",
-    }
-    return aliases.get(str(value).strip().lower(), str(value).strip().lower())
+    res = _STATUS_ALIASES.get(value)
+    if res is not None:
+        return res
+    norm = str(value).strip().lower()
+    return _STATUS_ALIASES.get(norm, norm)
 
 
 def validate_contribution_policy(value: Any) -> dict[str, Any]:
@@ -77,8 +91,10 @@ def validate_contribution_policy(value: Any) -> dict[str, Any]:
     the field that needs correction. Unknown IRA deductibility remains an
     explicit conservative default.
     """
+    if isinstance(value, _NormalizedPolicyDict):
+        return value
     if value is None:
-        return {"owners": {}}
+        return _NormalizedPolicyDict({"owners": {}})
     if not isinstance(value, Mapping):
         raise ValueError("contribution_policy must be an object")
     normalized_input = value.get("_normalized_contribution_policy") is True
@@ -89,7 +105,7 @@ def validate_contribution_policy(value: Any) -> dict[str, Any]:
     raw_owners = value.get("owners", {})
     if not isinstance(raw_owners, Mapping):
         raise ValueError("contribution_policy.owners must be an object")
-    normalized: dict[str, Any] = {"owners": {}}
+    normalized: dict[str, Any] = _NormalizedPolicyDict({"owners": {}})
     allowed_owner_fields = {
         "workplace_plan", "ira_deduction", "hsa_coverage", "hsa_eligible",
         "hsa_eligible_months", "hsa_employer_contribution_by_year",
@@ -218,8 +234,12 @@ class ContributionPolicy:
         rule_registry: Any = None,
         fallback_inflation: float = 0.025,
     ) -> None:
-        self.policy = validate_contribution_policy(policy)
-        self.owners = dict(self.policy.get("owners") or {})
+        if isinstance(policy, _NormalizedPolicyDict):
+            self.policy = policy
+            self.owners = policy.get("owners") or {}
+        else:
+            self.policy = validate_contribution_policy(policy)
+            self.owners = dict(self.policy.get("owners") or {})
         self.filing_status = _status(filing_status)
         self.rule_registry = rule_registry
         self.fallback_inflation = fallback_inflation
@@ -239,14 +259,19 @@ class ContributionPolicy:
         raw = self.owners.get(owner, {}) or {}
         if year is None:
             return raw
+        eb = raw.get("hsa_eligible_by_year")
+        mb = raw.get("hsa_eligible_months_by_year")
+        cb = raw.get("hsa_coverage_by_year")
+        if not eb and not mb and not cb:
+            return raw
         effective = dict(raw)
-        if year in raw.get("hsa_eligible_by_year", {}):
-            effective["hsa_eligible"] = raw["hsa_eligible_by_year"][year]
-        if year in raw.get("hsa_eligible_months_by_year", {}):
-            effective["hsa_eligible_months"] = raw["hsa_eligible_months_by_year"][year]
+        if eb and year in eb:
+            effective["hsa_eligible"] = eb[year]
+        if mb and year in mb:
+            effective["hsa_eligible_months"] = mb[year]
             effective["_hsa_months_explicit"] = True
-        if year in raw.get("hsa_coverage_by_year", {}):
-            effective["hsa_coverage"] = raw["hsa_coverage_by_year"][year]
+        if cb and year in cb:
+            effective["hsa_coverage"] = cb[year]
         return effective
 
     @staticmethod
