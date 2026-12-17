@@ -1,0 +1,300 @@
+import { type McMethod, type RunResult, engine } from "@engine";
+import { useMemo, useState } from "preact/hooks";
+import { getPath, setPath } from "../lib/config-edit";
+import { fmtMoney, fmtPct } from "../lib/format";
+import type { PlanStore } from "../state/plan-store";
+
+/** Exact SSA claiming-age adjustment relative to Full Retirement Age 67. */
+export function ssClaimingFactor(claimingAge: number): number {
+  const age = Math.min(70, Math.max(62, Math.round(claimingAge)));
+  if (age === 67) return 1.0;
+  if (age > 67) return 1.0 + (age - 67) * 0.08;
+  const monthsEarly = (67 - age) * 12;
+  const first36 = Math.min(36, monthsEarly);
+  const beyond36 = Math.max(0, monthsEarly - 36);
+  return 1.0 - first36 * (5 / 900) - beyond36 * (5 / 1200);
+}
+
+/** Cumulative real Social Security collected from claimingAge through longevityAge (inclusive). */
+export function cumulativeRealSS(
+  monthlyAt67: number,
+  claimingAge: number,
+  longevityAge: number,
+): number {
+  if (monthlyAt67 <= 0 || longevityAge < claimingAge) return 0;
+  const annual = monthlyAt67 * 12 * ssClaimingFactor(claimingAge);
+  return annual * (longevityAge - claimingAge + 1);
+}
+
+/** Age at which delaying from earlyAge to lateAge breaks even in real cumulative dollars. */
+export function ssBreakEvenAge(earlyAge: number, lateAge: number): number | null {
+  if (lateAge <= earlyAge) return null;
+  const rEarly = ssClaimingFactor(earlyAge);
+  const rLate = ssClaimingFactor(lateAge);
+  if (rLate <= rEarly) return null;
+  // Solve: rEarly * (age - earlyAge) = rLate * (age - lateAge)
+  const age = (rLate * lateAge - rEarly * earlyAge) / (rLate - rEarly);
+  return Number(age.toFixed(1));
+}
+
+interface StrategyPreset {
+  id: string;
+  label: string;
+  primaryAge: number;
+  spouseAge?: number;
+}
+
+interface EvaluatedStrategy extends StrategyPreset {
+  config: unknown;
+  result: RunResult;
+  primaryMonthly: number;
+  spouseMonthly: number;
+}
+
+export function SocialSecurityExplorer({
+  store,
+  method,
+  seed,
+}: {
+  store: PlanStore;
+  method: McMethod;
+  seed: number;
+}) {
+  const config = store.config.value;
+  const hasSpouse = getPath(config, "spouse") != null;
+  const primaryBenefit67 = Number(getPath(config, "social_security.primary_benefit_at_67") ?? 0);
+  const spouseBenefit67 = Number(getPath(config, "social_security.spouse_benefit_at_67") ?? 0);
+  const currentPrimaryAge = Number(getPath(config, "social_security.primary_claiming_age") ?? 67);
+  const currentSpouseAge = Number(getPath(config, "social_security.spouse_claiming_age") ?? 67);
+  const primaryLongevity = Number(getPath(config, "primary.longevity_age") ?? 92);
+  const spouseLongevity = Number(getPath(config, "spouse.longevity_age") ?? 92);
+
+  const [evalSims, setEvalSims] = useState(250);
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState("");
+  const [evaluated, setEvaluated] = useState<EvaluatedStrategy[]>([]);
+
+  const singlePreview = useMemo(() => {
+    return [62, 65, 67, 70].map((age) => ({
+      age,
+      factor: ssClaimingFactor(age),
+      monthly: primaryBenefit67 * ssClaimingFactor(age),
+      cumulative: cumulativeRealSS(primaryBenefit67, age, primaryLongevity),
+      breakEvenVs62: age > 62 ? ssBreakEvenAge(62, age) : null,
+    }));
+  }, [primaryBenefit67, primaryLongevity]);
+
+  const presets: StrategyPreset[] = useMemo(() => {
+    if (!hasSpouse) {
+      return [
+        { id: "p62", label: "Claim early (62)", primaryAge: 62 },
+        { id: "p65", label: "Claim at Medicare (65)", primaryAge: 65 },
+        { id: "p67", label: "Full Retirement Age (67)", primaryAge: 67 },
+        { id: "p70", label: "Maximum delayed (70)", primaryAge: 70 },
+      ];
+    }
+    const primaryHigher = primaryBenefit67 >= spouseBenefit67;
+    return [
+      { id: "both62", label: "Both early (62 / 62)", primaryAge: 62, spouseAge: 62 },
+      { id: "both67", label: "Both FRA (67 / 67)", primaryAge: 67, spouseAge: 67 },
+      {
+        id: "split62_70",
+        label: primaryHigher ? "Split: higher delays (70 / 62)" : "Split: higher delays (62 / 70)",
+        primaryAge: primaryHigher ? 70 : 62,
+        spouseAge: primaryHigher ? 62 : 70,
+      },
+      {
+        id: "split67_70",
+        label: primaryHigher ? "Split: FRA + delay (70 / 67)" : "Split: FRA + delay (67 / 70)",
+        primaryAge: primaryHigher ? 70 : 67,
+        spouseAge: primaryHigher ? 67 : 70,
+      },
+      { id: "both70", label: "Both delay to max (70 / 70)", primaryAge: 70, spouseAge: 70 },
+    ];
+  }, [hasSpouse, primaryBenefit67, spouseBenefit67]);
+
+  async function runMatrix() {
+    setRunning(true);
+    setError("");
+    setEvaluated([]);
+    try {
+      if (!engine.isReady()) await engine.bootstrap();
+      const rows: EvaluatedStrategy[] = [];
+      for (const preset of presets) {
+        let next = JSON.parse(JSON.stringify(config));
+        next = setPath(next, "social_security.primary_claiming_age", preset.primaryAge);
+        if (hasSpouse && preset.spouseAge !== undefined) {
+          next = setPath(next, "social_security.spouse_claiming_age", preset.spouseAge);
+        }
+        const res = await engine.run(next, { simulations: evalSims, method, seed });
+        rows.push({
+          ...preset,
+          config: next,
+          result: res,
+          primaryMonthly: primaryBenefit67 * ssClaimingFactor(preset.primaryAge),
+          spouseMonthly:
+            hasSpouse && preset.spouseAge !== undefined
+              ? spouseBenefit67 * ssClaimingFactor(preset.spouseAge)
+              : 0,
+        });
+        setEvaluated([...rows]);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  const noBenefitsConfigured = primaryBenefit67 <= 0 && (!hasSpouse || spouseBenefit67 <= 0);
+
+  return (
+    <section class="panel" aria-label="Social Security claiming explorer">
+      <h2>Social Security claiming optimizer</h2>
+      <p class="muted small">
+        Compare claiming ages 62–70 for lifetime real benefits, break-even ages, survivor
+        protection, and full-plan Monte Carlo impact. Current plan: primary at age{" "}
+        <strong>{currentPrimaryAge}</strong>
+        {hasSpouse ? `, spouse at age ${currentSpouseAge}` : ""}.
+      </p>
+
+      {noBenefitsConfigured ? (
+        <output class="coverage-notice">
+          Enter estimated monthly Social Security benefits at age 67 under Household &amp; Social
+          Security in the editor to compare claiming strategies.
+        </output>
+      ) : (
+        <>
+          <div class="table-wrap" style={{ marginBottom: "12px" }}>
+            <table class="review-data-table">
+              <caption>
+                Primary claiming age preview (through longevity age {primaryLongevity})
+              </caption>
+              <thead>
+                <tr>
+                  <th>Claiming age</th>
+                  <th class="num-col">% of FRA</th>
+                  <th class="num-col">Monthly benefit</th>
+                  <th class="num-col">Cumulative real (to {primaryLongevity})</th>
+                  <th class="num-col">Break-even vs. 62</th>
+                </tr>
+              </thead>
+              <tbody>
+                {singlePreview.map((item) => (
+                  <tr key={item.age}>
+                    <th>
+                      Age {item.age}{" "}
+                      {item.age === currentPrimaryAge && <span class="pill">Current</span>}
+                    </th>
+                    <td class="num-col">{fmtPct(item.factor)}</td>
+                    <td class="num-col">{fmtMoney(item.monthly)}/mo</td>
+                    <td class="num-col">{fmtMoney(item.cumulative)}</td>
+                    <td class="num-col">
+                      {item.breakEvenVs62 !== null ? `Age ${item.breakEvenVs62}` : "Baseline"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {hasSpouse && spouseBenefit67 > 0 && (
+            <p class="muted small">
+              Spouse FRA benefit: {fmtMoney(spouseBenefit67)}/mo (longevity age {spouseLongevity}).
+              Delaying the higher earner’s benefit to 70 permanently increases the survivor benefit.
+            </p>
+          )}
+
+          <div class="whatif-controls">
+            <label>
+              Simulations per strategy
+              <select
+                value={String(evalSims)}
+                onChange={(e) => setEvalSims(Number(e.currentTarget.value))}
+              >
+                <option value="100">100 · quick</option>
+                <option value="250">250 · balanced</option>
+                <option value="500">500 · thorough</option>
+              </select>
+            </label>
+            <button
+              type="button"
+              class="btn btn--primary"
+              disabled={running}
+              onClick={() => void runMatrix()}
+            >
+              {running
+                ? "Comparing claiming strategies…"
+                : `Compare ${presets.length} claiming strategies`}
+            </button>
+          </div>
+
+          {error && (
+            <p class="error small" role="alert">
+              {error}
+            </p>
+          )}
+
+          {evaluated.length > 0 && (
+            <div class="table-wrap">
+              <table class="review-data-table">
+                <thead>
+                  <tr>
+                    <th>Strategy</th>
+                    <th class="num-col">Monthly SS</th>
+                    <th class="num-col">Adjusted funded</th>
+                    <th class="num-col">Planned met</th>
+                    <th class="num-col">Median taxes</th>
+                    <th class="num-col">Median final NW</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {evaluated.map((row) => {
+                    const isCurrent =
+                      row.primaryAge === currentPrimaryAge &&
+                      (!hasSpouse || row.spouseAge === currentSpouseAge);
+                    return (
+                      <tr key={row.id}>
+                        <th>
+                          {row.label} {isCurrent && <span class="pill">Current</span>}
+                        </th>
+                        <td class="num-col">
+                          {fmtMoney(row.primaryMonthly + row.spouseMonthly)}/mo
+                        </td>
+                        <td class="num-col">
+                          {fmtPct(
+                            row.result.outcomes?.adjusted_spending_met_rate ??
+                              row.result.kpis.successRate,
+                          )}
+                        </td>
+                        <td class="num-col">
+                          {row.result.outcomes
+                            ? fmtPct(row.result.outcomes.planned_spending_met_rate)
+                            : "—"}
+                        </td>
+                        <td class="num-col">{fmtMoney(row.result.kpis.medianLifetimeTaxes)}</td>
+                        <td class="num-col">{fmtMoney(row.result.kpis.medianFinalNetWorth)}</td>
+                        <td>
+                          {!isCurrent && (
+                            <button
+                              type="button"
+                              class="btn btn--sm"
+                              onClick={() => store.replaceConfig(row.config)}
+                            >
+                              Apply ages
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}

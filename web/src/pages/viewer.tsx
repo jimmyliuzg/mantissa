@@ -1,6 +1,7 @@
 import type { McPercentilePoint, RunResult } from "@engine";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { CashFlowChart } from "../components/cash-flow-chart";
+import { CashFlowSankey } from "../components/cash-flow-sankey";
 import { ConfigDrawer } from "../components/config-drawer";
 import { KpiRow } from "../components/kpi-row";
 import { ModelWarnings } from "../components/model-warnings";
@@ -9,8 +10,10 @@ import { OutcomeSummary, SpendingDetail } from "../components/outcome-summary";
 import { PlanComparison } from "../components/plan-comparison";
 import { PlanReview } from "../components/plan-review";
 import { PortfolioChart } from "../components/portfolio-chart";
+import { RothConversionExplorer } from "../components/roth-conversion-explorer";
 import { RunBadge, RunProgress } from "../components/run-progress";
 import { ShareBar } from "../components/share-bar";
+import { SocialSecurityExplorer } from "../components/ss-claiming-explorer";
 import { TaxLedger } from "../components/tax-ledger";
 import { WhatIfExplorer } from "../components/what-if-explorer";
 import { getPath } from "../lib/config-edit";
@@ -28,7 +31,7 @@ import { decodeConfig, decodeSnapshot, readShareFromLocation } from "../lib/shar
 import { type PlanStore, createPlanStore } from "../state/plan-store";
 import "./viewer.css";
 
-type ResultsTab = "overview" | "cashflow" | "ledger" | "whatif";
+type ResultsTab = "overview" | "cashflow" | "explorers" | "ledger" | "whatif";
 
 type InitialState = {
   kind: "config" | "snapshot";
@@ -406,7 +409,8 @@ export function ViewerBody({ initial }: { initial: InitialState }) {
                 {(
                   [
                     ["overview", "Overview"],
-                    ["cashflow", "Cash Flow & Portfolio"],
+                    ["cashflow", "Cash Flow & Sankey"],
+                    ["explorers", "Roth & Social Security"],
                     ["ledger", "Taxes & Ledger"],
                     ["whatif", "What-If & Solver"],
                   ] as const
@@ -572,6 +576,8 @@ function Ready({
           <CashFlowChart rows={result.cashFlow} retirementYear={retirementYear} />
         </section>
 
+        <CashFlowSankey rows={result.cashFlow} retirementYear={retirementYear} units={units} />
+
         <section class="panel">
           <h2>Portfolio composition &amp; liquidity bridge</h2>
           <p class="muted small">
@@ -582,6 +588,15 @@ function Ready({
         </section>
 
         <SpendingDetail rows={result.cashFlow} outcomes={result.outcomes} />
+      </>
+    );
+  }
+
+  if (activeTab === "explorers") {
+    return (
+      <>
+        <RothConversionExplorer store={store} rows={result.cashFlow} method={method} seed={seed} />
+        <SocialSecurityExplorer store={store} method={method} seed={seed} />
       </>
     );
   }

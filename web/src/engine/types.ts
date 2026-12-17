@@ -65,6 +65,8 @@ export interface CashFlowRow {
   plannedSpendingMet?: boolean;
   accountAccessMet?: boolean | null;
   balancesByTreatment?: TaxBucketBalances;
+  withdrawalsByTreatment?: TaxBucketBalances;
+  contributionsByTreatment?: TaxBucketBalances;
   totalAssets?: number;
   totalLiabilities?: number;
   withdrawals?: number;

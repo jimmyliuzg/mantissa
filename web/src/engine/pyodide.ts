@@ -213,6 +213,8 @@ result = {
             "restrictedSpendingBalance": r.get("restricted_spending_balance"),
             "accessShortfall": r.get("access_shortfall", 0.0),
             "balancesByTreatment": _bucket_balances(r.get("account_balances")),
+            "withdrawalsByTreatment": _bucket_balances(r.get("withdrawals_by_account")),
+            "contributionsByTreatment": _bucket_balances(r.get("contributions")),
             "totalAssets": float(r.get("total_assets", 0.0) or 0.0),
             "totalLiabilities": float(r.get("total_liabilities", 0.0) or 0.0),
             "withdrawals": _sum_or_float(r.get("withdrawals")),

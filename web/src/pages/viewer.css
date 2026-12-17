@@ -160,6 +160,37 @@
   margin-top: 12px;
   font-size: 13px;
 }
+.sankey-controls {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 10px 0 8px;
+}
+.sankey-slider {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 12px;
+  align-items: center;
+  margin-bottom: 10px;
+}
+.sankey-slider input[type="range"] {
+  width: 100%;
+  accent-color: var(--accent);
+}
+.sankey-readout {
+  display: block;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+}
+.sankey-svg path {
+  transition: fill-opacity 0.12s ease;
+  cursor: pointer;
+}
 @media print {
   .drawer,
   .viewer-tabs,

@@ -78,6 +78,8 @@ def test_browser_outcomes_match_native_engine_and_keep_unassessed_access_null():
     assert browser['cashFlow'][0]['accountAccessMet'] is None
     assert browser['cashFlow'][0]['fundingShortfall'] == 0
     assert 'balancesByTreatment' in browser['cashFlow'][0]
+    assert 'withdrawalsByTreatment' in browser['cashFlow'][0]
+    assert 'contributionsByTreatment' in browser['cashFlow'][0]
     assert browser['cashFlow'][0]['balancesByTreatment']['taxable'] >= 0
     assert 'magiNominal' in browser['cashFlow'][0]
     assert 'withdrawals' in browser['cashFlow'][0]
