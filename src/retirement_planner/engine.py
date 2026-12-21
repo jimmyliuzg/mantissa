@@ -1192,7 +1192,8 @@ class RetirementPlanner:
         ca_income_adjustment: float = 0.0,
         charitable_limit_pct: float = 0.6,
         wages_by_owner: Optional[dict] = None,
-    ) -> float:
+        return_breakdown: bool = False,
+    ):
         """Calculate federal + CA state taxes using versioned tax law.
 
         Now includes: NIIT, AMT, SALT cap, QCD, child tax credit,
@@ -1305,11 +1306,13 @@ class RetirementPlanner:
             federal_tax = 0.0
 
         # NIIT
+        niit_tax = 0.0
         if magi > niit_thresh:
             inv_inc = inc_cg + income.qualified_dividends + income.investment_ordinary
             if inv_inc > 0.0:
                 excess = magi - niit_thresh
-                federal_tax += (inv_inc if inv_inc < excess else excess) * niit_rate
+                niit_tax = (inv_inc if inv_inc < excess else excess) * niit_rate
+                federal_tax += niit_tax
 
         # State tax
         if state_code == "CA":
@@ -1351,7 +1354,32 @@ class RetirementPlanner:
             if total_wages > payroll_thresh:
                 payroll_tax += 0.009 * (total_wages - payroll_thresh)
 
-        return federal_tax + state_tax + payroll_tax
+        total_tax = federal_tax + state_tax + payroll_tax
+        if not return_breakdown:
+            return total_tax
+
+        marginal_fed_rate = 0.0
+        if ordinary_after_deduction > 0.0:
+            for upper, rate in fed_b:
+                marginal_fed_rate = rate
+                if ordinary_after_deduction <= upper:
+                    break
+
+        return {
+            "total": total_tax,
+            "federal_tax": federal_tax,
+            "federal_ordinary": federal_ordinary,
+            "federal_ltcg": ltcg_tax,
+            "amt": amt,
+            "niit": niit_tax,
+            "child_tax_credit": credit,
+            "state_tax": state_tax,
+            "payroll_tax": payroll_tax,
+            "standard_deduction": std_ded,
+            "itemized_deduction": itemized,
+            "deduction_used": deduction,
+            "marginal_federal_rate": marginal_fed_rate,
+        }
 
     # ------------------------------------------------------------------
     # IRMAA — Income-Related Monthly Adjustment Amount (Medicare surcharges)
@@ -2478,6 +2506,7 @@ class RetirementPlanner:
 
             investment_ordinary = investment_qualified = investment_cash = investment_capital_gains = 0.0
             investment_by_account = {} if collect_projections else None
+            investment_growth_by_account = {} if collect_projections else None
             for account_id, opening in list(balances.items()):
                 if opening <= 0.0:
                     continue
@@ -2510,6 +2539,8 @@ class RetirementPlanner:
                         actual_rate = (1.0 + actual_rate) / one_plus_inf - 1.0
 
                 grown = opening * (1.0 + actual_rate) if actual_rate > -1.0 else 0.0
+                if collect_projections:
+                    investment_growth_by_account[account_id] = grown - opening
                 balances[account_id] = grown
                 if (
                     account.tax_treatment == "taxable"
@@ -2558,6 +2589,7 @@ class RetirementPlanner:
             # IRMAA Medicare surcharges
             num_medicare = snap.medicare_adult_count
             irmaa_amount = 0.0
+            magi_2yr_ago = 0.0
             if num_medicare > 0:
                 magi_2yr_ago = magi_history.get(year - 2, 0.0)
                 irmaa_amount = tax_law_irmaa(magi_2yr_ago, law, num_people=num_medicare) / nominal_factor
@@ -2657,6 +2689,7 @@ class RetirementPlanner:
 
             # Roth conversions
             _roth_conversion_income = 0.0
+            roth_conversions_by_account = {} if collect_projections else None
             if has_roth_conv:
                 reserves = {}
                 for aid, _account in withdrawal_engine._pretax_accounts:
@@ -2681,6 +2714,9 @@ class RetirementPlanner:
                     owner = owner_map.get(target_acct.id, (target_acct.owner or "primary").lower())
                     if target_acct.account_type == "roth_ira":
                         withdrawal_engine.access.add_conversion(owner, conversion["amount"] * nominal_factor, year)
+                    if collect_projections and conversion["amount"] > 0:
+                        src = conversion["source"]
+                        roth_conversions_by_account[src] = roth_conversions_by_account.get(src, 0.0) + conversion["amount"]
                 if rc_result.total_converted > 0:
                     _roth_conversion_income = rc_result.ordinary_income_added
 
@@ -2692,7 +2728,7 @@ class RetirementPlanner:
                 for windfall in self.scenario.windfalls:
                     if windfall.date.year != year:
                         continue
-                    t_aid = windfall.goes_to_account
+                    t_aid = windfall.goes_to_account or surplus_destination
                     if not t_aid or t_aid not in balances:
                         continue
                     amount = windfall.amount * adj_factor
@@ -3106,6 +3142,11 @@ class RetirementPlanner:
                     if (needed > 0.0 or rmd_possible)
                     else ()
                 )
+                year_rmds_by_account = (
+                    dict(withdrawal_engine.last_rmds_by_account)
+                    if (needed > 0.0 or rmd_possible)
+                    else {}
+                )
             else:
                 if needed > 0.0 or rmd_possible:
                     pre_balances = balances.copy()
@@ -3244,6 +3285,35 @@ class RetirementPlanner:
                 total_estate_tax = year_estate_tax
 
             if projections is not None:
+                tax_bd = self.calculate_taxes(
+                    year,
+                    taxable_income_for_tax,
+                    scenario_name,
+                    filing_status=filing_status,
+                    inflation_rate=inflation_rate,
+                    years_from_base=years_from_base,
+                    num_children=num_children,
+                    wages_by_owner=wages_for_tax,
+                    ca_income_adjustment=base_ca_adj + (hsa_deduction + employer_hsa_ca - taxable_ss) * nominal_factor,
+                    return_breakdown=True,
+                    **tax_options,
+                )
+                glidepath_alloc = self.get_equity_allocation(primary_age)
+                gross_taxable_base = max(
+                    0.0,
+                    annual_income
+                    - investment_cash
+                    + investment_ordinary
+                    + investment_qualified
+                    + max(0.0, investment_capital_gains)
+                    + _roth_conversion_income
+                    + event_ordinary
+                    + max(0.0, event_capital_gains)
+                    + withdrawal_ordinary
+                    + max(0.0, withdrawal_cg),
+                )
+                effective_tax_rate = (taxes / gross_taxable_base) if gross_taxable_base > 0.0 else 0.0
+                rmd_total = sum(year_rmds_by_account.values())
                 projections.append({
                     "year": year,
                     "primary_age": primary_age,
@@ -3263,6 +3333,7 @@ class RetirementPlanner:
                     "investment_income": investment_ordinary + investment_qualified + investment_capital_gains,
                     "investment_cash_income": investment_cash,
                     "investment_income_by_account": investment_by_account,
+                    "investment_growth_by_account": investment_growth_by_account,
                     "qualified_dividends_nominal": inv_qual_nom,
                     "capital_gain_distributions_nominal": investment_capital_gains * nominal_factor,
                     "magi_nominal": magi,
@@ -3281,6 +3352,13 @@ class RetirementPlanner:
                         aid: sum(w.amount for w in withdrawals if w.account_id == aid and w.tax_treatment != "rmd_reinvested")
                         for aid in balances
                     },
+                    "rmd_total": rmd_total,
+                    "rmd_by_account": year_rmds_by_account,
+                    "roth_conversions_executed": _roth_conversion_income,
+                    "roth_conversions_by_account": roth_conversions_by_account,
+                    "irmaa_surcharge": irmaa_amount,
+                    "irmaa_magi_lookback_nominal": magi_2yr_ago,
+                    "effective_equity_pct": glidepath_alloc.equity_pct,
                     "roth_conversion_schedule": withdrawal_engine.access.schedule(),
                     "taxable_basis_nominal": {aid: value * nominal_factor for aid, value in cost_basis.basis_by_account.items()},
                     "mortgage_balances_nominal": dict(mortgage_balances),
@@ -3294,6 +3372,16 @@ class RetirementPlanner:
                     "cash_expenses": annual_expenses,
                     "funded_expenses": funded_expenses,
                     "taxes": taxes,
+                    "federal_tax": tax_bd["federal_tax"] / nominal_factor,
+                    "federal_ordinary_tax": tax_bd["federal_ordinary"] / nominal_factor,
+                    "federal_ltcg_tax": tax_bd["federal_ltcg"] / nominal_factor,
+                    "amt_tax": tax_bd["amt"] / nominal_factor,
+                    "niit_tax": tax_bd["niit"] / nominal_factor,
+                    "child_tax_credit": tax_bd["child_tax_credit"] / nominal_factor,
+                    "state_tax": tax_bd["state_tax"] / nominal_factor,
+                    "payroll_tax": tax_bd["payroll_tax"] / nominal_factor,
+                    "effective_tax_rate": effective_tax_rate,
+                    "marginal_federal_rate": tax_bd["marginal_federal_rate"],
                     "ordinary_income_nominal": tax_ordinary_nominal,
                     "capital_gains_nominal": tax_cg_nominal,
                     "aca_subsidy": subsidy_used,

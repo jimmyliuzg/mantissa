@@ -21,7 +21,10 @@ export function useElementWidth<T extends HTMLElement>(fallback: number) {
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const update = () => setWidth(Math.max(CHART_MIN_WIDTH, el.clientWidth));
+    const update = () => {
+      const measured = Math.floor(el.getBoundingClientRect().width) || el.clientWidth;
+      if (measured > 0) setWidth(Math.max(CHART_MIN_WIDTH, measured));
+    };
     update();
     const ro = new ResizeObserver(update);
     ro.observe(el);

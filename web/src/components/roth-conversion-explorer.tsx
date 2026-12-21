@@ -119,11 +119,13 @@ export function RothConversionExplorer({
   rows,
   method,
   seed,
+  current = true,
 }: {
   store: PlanStore;
   rows: CashFlowRow[];
   method: McMethod;
   seed: number;
+  current?: boolean;
 }) {
   const config = store.config.value;
   const accounts = items(config, "accounts");
@@ -197,7 +199,15 @@ export function RothConversionExplorer({
         effectiveTarget,
         STRATEGY_LABELS[strategy],
       );
-      const opts = { simulations: evalSims, method, seed };
+      const activeScenario = store.scenario?.value ?? "mean";
+      const activeStochastic = Boolean(store.stochastic?.value);
+      const opts = {
+        simulations: evalSims,
+        method,
+        seed,
+        ...(activeScenario !== "mean" ? { scenario: activeScenario } : {}),
+        ...(activeStochastic ? { stochastic: true } : {}),
+      };
       const [noConv, withConv] = await Promise.all([
         engine.run(noConvConfig, opts),
         engine.run(withConvConfig, opts),
@@ -218,6 +228,13 @@ export function RothConversionExplorer({
         the Medicare IRMAA Tier 1 cliff, then test lifetime tax and net-worth impact with the full
         engine.
       </p>
+
+      {!current && (
+        <output class="coverage-notice">
+          Your active plan changed and is recalculating. Wait for the projection to finish before
+          evaluating conversions.
+        </output>
+      )}
 
       {(preTaxAccounts.length === 0 || rothAccounts.length === 0) && (
         <output class="coverage-notice">
@@ -321,7 +338,7 @@ export function RothConversionExplorer({
         <button
           type="button"
           class="btn btn--primary"
-          disabled={!canEvaluate || running}
+          disabled={!canEvaluate || running || !current}
           onClick={() => void runComparison()}
         >
           {running ? "Evaluating ladder…" : "Compare with no conversions"}

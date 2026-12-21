@@ -346,9 +346,9 @@ export function createWorkerEngine(
           results,
           effectiveSeed: prep.effectiveSeed ?? options.seed,
           method: prep.method ?? options.method,
-          scenario: prep.scenario ?? "mean",
+          scenario: prep.scenario ?? options.scenario ?? "mean",
           numSimulations: prep.numSimulations ?? options.simulations,
-          stochastic: prep.stochastic ?? false,
+          stochastic: prep.stochastic ?? Boolean(options.stochastic),
           returnVolatility: prep.returnVolatility ?? 0.15,
           stressLevel: prep.stressLevel ?? 0,
           historicalStartIndices: prep.historicalStartIndices ?? null,
@@ -405,11 +405,11 @@ export function createWorkerEngine(
           const count = end - start;
           const chunkSpec: McChunkSpec = {
             count,
-            scenario: prep?.scenario ?? "mean",
+            scenario: prep?.scenario ?? options.scenario ?? "mean",
             returnVolatility: prep?.returnVolatility ?? 0.15,
             method: prep?.method ?? options.method,
             stressLevel: prep?.stressLevel ?? 0,
-            stochastic: prep?.stochastic ?? false,
+            stochastic: prep?.stochastic ?? Boolean(options.stochastic),
             shocksChunk: prep?.shocks ? prep.shocks.slice(start, end) : null,
             historicalStartIndices: prep?.historicalStartIndices
               ? prep.historicalStartIndices.slice(start, end)

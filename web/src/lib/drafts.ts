@@ -14,11 +14,28 @@ export function remembersPlan(): boolean {
     return false;
   }
 }
-export function saveDraft(config: unknown, sims = 1000, seed = 42): boolean {
+export interface ExtraDraftOptions {
+  method?: "gaussian" | "historical";
+  scenario?: "optimistic" | "mean" | "pessimistic";
+  stochastic?: boolean;
+}
+export function saveDraft(
+  config: unknown,
+  sims = 1000,
+  seed = 42,
+  extra?: ExtraDraftOptions,
+): boolean {
   try {
+    const opts = {
+      sims,
+      seed,
+      ...(extra?.method ? { method: extra.method } : {}),
+      ...(extra?.scenario ? { scenario: extra.scenario } : {}),
+      ...(extra?.stochastic !== undefined ? { stochastic: extra.stochastic } : {}),
+    };
     sessionStorage.setItem("mantissa:config", JSON.stringify(config));
-    sessionStorage.setItem("mantissa:run-options", JSON.stringify({ sims, seed }));
-    if (remembersPlan()) localStorage.setItem(KEY, JSON.stringify({ config, sims, seed }));
+    sessionStorage.setItem("mantissa:run-options", JSON.stringify(opts));
+    if (remembersPlan()) localStorage.setItem(KEY, JSON.stringify({ config, ...opts }));
     return true;
   } catch {
     return false;
@@ -29,14 +46,26 @@ export function setRememberPlan(
   config: unknown,
   sims: number,
   seed: number,
+  extra?: ExtraDraftOptions,
 ): boolean {
   try {
     if (remember) {
       localStorage.setItem(FLAG, "yes");
-      localStorage.setItem(KEY, JSON.stringify({ config, sims, seed }));
+      localStorage.setItem(
+        KEY,
+        JSON.stringify({
+          config,
+          sims,
+          seed,
+          ...(extra?.method ? { method: extra.method } : {}),
+          ...(extra?.scenario ? { scenario: extra.scenario } : {}),
+          ...(extra?.stochastic !== undefined ? { stochastic: extra.stochastic } : {}),
+        }),
+      );
     } else {
       localStorage.removeItem(FLAG);
       localStorage.removeItem(KEY);
+      localStorage.removeItem("mantissa:scenarios:v1");
     }
     return true;
   } catch {

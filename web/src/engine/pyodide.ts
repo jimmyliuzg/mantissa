@@ -121,6 +121,8 @@ export const pyodideEngine: Engine = {
     pyodide.globals.set("MANTISSA_SIMS", opts.simulations);
     pyodide.globals.set("MANTISSA_METHOD", opts.method);
     pyodide.globals.set("MANTISSA_SEED", opts.seed);
+    pyodide.globals.set("MANTISSA_SCENARIO", opts.scenario ?? "mean");
+    pyodide.globals.set("MANTISSA_STOCHASTIC", Boolean(opts.stochastic));
 
     const code = `
 import json
@@ -131,11 +133,16 @@ if "MANTISSA_CONFIG_JSON" in globals():
 else:
     cfg = MANTISSA_CONFIG.to_py() if hasattr(MANTISSA_CONFIG, "to_py") else dict(MANTISSA_CONFIG)
     planner = RetirementPlanner.from_dict(cfg)
-project = planner.project_cash_flow()
+_scenario_name = str(MANTISSA_SCENARIO) if "MANTISSA_SCENARIO" in globals() else "mean"
+_stochastic = bool(MANTISSA_STOCHASTIC) if "MANTISSA_STOCHASTIC" in globals() else False
+project = planner.project_cash_flow(scenario_name=_scenario_name)
 mc = MonteCarloEngine(planner).run(
     num_simulations=int(MANTISSA_SIMS),
+    scenario=_scenario_name,
     method=str(MANTISSA_METHOD),
     seed=int(MANTISSA_SEED),
+    stress_level=planner.stress_level,
+    stochastic=_stochastic,
 )
 
 def _norm_pctile(mc, p):
@@ -230,6 +237,24 @@ result = {
             "filingStatus": str(r.get("filing_status", "")),
             "estateTax": float(r.get("estate_tax", 0.0) or 0.0),
             "netWorthAfterEstate": r.get("net_worth_after_estate"),
+            "federalTax": float(r.get("federal_tax", 0.0) or 0.0),
+            "federalOrdinaryTax": float(r.get("federal_ordinary_tax", 0.0) or 0.0),
+            "federalLtcgTax": float(r.get("federal_ltcg_tax", 0.0) or 0.0),
+            "amtTax": float(r.get("amt_tax", 0.0) or 0.0),
+            "niitTax": float(r.get("niit_tax", 0.0) or 0.0),
+            "stateTax": float(r.get("state_tax", 0.0) or 0.0),
+            "payrollTax": float(r.get("payroll_tax", 0.0) or 0.0),
+            "effectiveTaxRate": float(r.get("effective_tax_rate", 0.0) or 0.0),
+            "marginalFederalRate": float(r.get("marginal_federal_rate", 0.0) or 0.0),
+            "rmdTotal": float(r.get("rmd_total", 0.0) or 0.0),
+            "rmdByAccount": _num_dict(r.get("rmd_by_account")),
+            "rothConversionsExecuted": float(r.get("roth_conversions_executed", 0.0) or 0.0),
+            "rothConversionsByAccount": _num_dict(r.get("roth_conversions_by_account")),
+            "irmaaSurcharge": float(r.get("irmaa_surcharge", 0.0) or 0.0),
+            "irmaaMagiLookbackNominal": float(r.get("irmaa_magi_lookback_nominal", 0.0) or 0.0),
+            "effectiveEquityPct": float(r.get("effective_equity_pct", 1.0) if r.get("effective_equity_pct") is not None else 1.0),
+            "investmentGrowthByAccount": _num_dict(r.get("investment_growth_by_account")),
+            "accountBalances": _num_dict(r.get("account_balances")),
         }
         for r in project
     ],
@@ -278,13 +303,17 @@ json.dumps(result)
     pyodide.globals.set("MANTISSA_SIMS", opts.simulations);
     pyodide.globals.set("MANTISSA_METHOD", opts.method);
     pyodide.globals.set("MANTISSA_SEED", opts.seed);
+    pyodide.globals.set("MANTISSA_SCENARIO", opts.scenario ?? "mean");
+    pyodide.globals.set("MANTISSA_STOCHASTIC", Boolean(opts.stochastic));
 
     const deterministicCode = `
 import json
 from retirement_planner import RetirementPlanner, MonteCarloEngine
 
+_prog_scenario = str(MANTISSA_SCENARIO) if "MANTISSA_SCENARIO" in globals() else "mean"
+_prog_stochastic = bool(MANTISSA_STOCHASTIC) if "MANTISSA_STOCHASTIC" in globals() else False
 _progressive_planner = RetirementPlanner.from_json(MANTISSA_CONFIG_JSON)
-_progressive_project = _progressive_planner.project_cash_flow()
+_progressive_project = _progressive_planner.project_cash_flow(scenario_name=_prog_scenario)
 
 _prog_acct_tax = {a.id: getattr(a, "tax_treatment", "other") for a in _progressive_planner.scenario.accounts}
 
@@ -355,6 +384,24 @@ _progressive_cash_flow = [
         "filingStatus": str(r.get("filing_status", "")),
         "estateTax": float(r.get("estate_tax", 0.0) or 0.0),
         "netWorthAfterEstate": r.get("net_worth_after_estate"),
+        "federalTax": float(r.get("federal_tax", 0.0) or 0.0),
+        "federalOrdinaryTax": float(r.get("federal_ordinary_tax", 0.0) or 0.0),
+        "federalLtcgTax": float(r.get("federal_ltcg_tax", 0.0) or 0.0),
+        "amtTax": float(r.get("amt_tax", 0.0) or 0.0),
+        "niitTax": float(r.get("niit_tax", 0.0) or 0.0),
+        "stateTax": float(r.get("state_tax", 0.0) or 0.0),
+        "payrollTax": float(r.get("payroll_tax", 0.0) or 0.0),
+        "effectiveTaxRate": float(r.get("effective_tax_rate", 0.0) or 0.0),
+        "marginalFederalRate": float(r.get("marginal_federal_rate", 0.0) or 0.0),
+        "rmdTotal": float(r.get("rmd_total", 0.0) or 0.0),
+        "rmdByAccount": _prog_num_dict(r.get("rmd_by_account")),
+        "rothConversionsExecuted": float(r.get("roth_conversions_executed", 0.0) or 0.0),
+        "rothConversionsByAccount": _prog_num_dict(r.get("roth_conversions_by_account")),
+        "irmaaSurcharge": float(r.get("irmaa_surcharge", 0.0) or 0.0),
+        "irmaaMagiLookbackNominal": float(r.get("irmaa_magi_lookback_nominal", 0.0) or 0.0),
+        "effectiveEquityPct": float(r.get("effective_equity_pct", 1.0) if r.get("effective_equity_pct") is not None else 1.0),
+        "investmentGrowthByAccount": _prog_num_dict(r.get("investment_growth_by_account")),
+        "accountBalances": _prog_num_dict(r.get("account_balances")),
     }
     for r in _progressive_project
 ]
@@ -399,8 +446,11 @@ json.dumps(_partial_result)
 try:
     _mc = MonteCarloEngine(_progressive_planner).run(
         num_simulations=int(MANTISSA_SIMS),
+        scenario=_prog_scenario,
         method=str(MANTISSA_METHOD),
         seed=int(MANTISSA_SEED),
+        stress_level=_progressive_planner.stress_level,
+        stochastic=_prog_stochastic,
     )
 
     def _prog_norm_pctile(mc, p):
@@ -447,7 +497,11 @@ try:
     }
     _full_json = json.dumps(_full_result)
 finally:
-    for _k in ("_progressive_planner", "_progressive_project", "_progressive_cash_flow", "_partial_result", "_mc", "_full_result"):
+    for _k in (
+        "_progressive_planner", "_progressive_project", "_progressive_cash_flow",
+        "_partial_result", "_mc", "_full_result",
+        "_prog_scenario", "_prog_stochastic", "_prog_acct_tax",
+    ):
         globals().pop(_k, None)
 _full_json
 `;
@@ -590,6 +644,24 @@ def _pool_format_cash_flow(planner, project):
             "filingStatus": str(r.get("filing_status", "")),
             "estateTax": float(r.get("estate_tax", 0.0) or 0.0),
             "netWorthAfterEstate": r.get("net_worth_after_estate"),
+            "federalTax": float(r.get("federal_tax", 0.0) or 0.0),
+            "federalOrdinaryTax": float(r.get("federal_ordinary_tax", 0.0) or 0.0),
+            "federalLtcgTax": float(r.get("federal_ltcg_tax", 0.0) or 0.0),
+            "amtTax": float(r.get("amt_tax", 0.0) or 0.0),
+            "niitTax": float(r.get("niit_tax", 0.0) or 0.0),
+            "stateTax": float(r.get("state_tax", 0.0) or 0.0),
+            "payrollTax": float(r.get("payroll_tax", 0.0) or 0.0),
+            "effectiveTaxRate": float(r.get("effective_tax_rate", 0.0) or 0.0),
+            "marginalFederalRate": float(r.get("marginal_federal_rate", 0.0) or 0.0),
+            "rmdTotal": float(r.get("rmd_total", 0.0) or 0.0),
+            "rmdByAccount": _pool_num_dict(r.get("rmd_by_account")),
+            "rothConversionsExecuted": float(r.get("roth_conversions_executed", 0.0) or 0.0),
+            "rothConversionsByAccount": _pool_num_dict(r.get("roth_conversions_by_account")),
+            "irmaaSurcharge": float(r.get("irmaa_surcharge", 0.0) or 0.0),
+            "irmaaMagiLookbackNominal": float(r.get("irmaa_magi_lookback_nominal", 0.0) or 0.0),
+            "effectiveEquityPct": float(r.get("effective_equity_pct", 1.0) if r.get("effective_equity_pct") is not None else 1.0),
+            "investmentGrowthByAccount": _pool_num_dict(r.get("investment_growth_by_account")),
+            "accountBalances": _pool_num_dict(r.get("account_balances")),
         }
         for r in project
     ]
@@ -598,8 +670,9 @@ def _pool_format_cash_flow(planner, project):
 const prepareDeterministicCode = `
 ${PYTHON_SHARED_HELPERS}
 try:
+    _prep_scenario = str(MANTISSA_SCENARIO) if "MANTISSA_SCENARIO" in globals() else "mean"
     _planner = _pool_get_planner(MANTISSA_CONFIG_JSON)
-    _project = _planner.project_cash_flow()
+    _project = _planner.project_cash_flow(scenario_name=_prep_scenario)
     _prep_cash_flow = _pool_format_cash_flow(_planner, _project)
     _prep_planner_warnings = list(_planner.model_warnings)
     _prep_project_warnings = [message for row in _project for message in row.get("model_warnings", [])]
@@ -608,6 +681,7 @@ try:
         for message in dict.fromkeys(_prep_planner_warnings + _prep_project_warnings)
     ]
     _prep_config_json = MANTISSA_CONFIG_JSON
+    _prep_cached_scenario = _prep_scenario
     _partial = {
         "mcPending": True,
         "kpis": {
@@ -632,7 +706,7 @@ try:
     }
     _partial_json = json.dumps(_partial)
 except Exception:
-    for _k in ("_prep_cash_flow", "_prep_planner_warnings", "_prep_project_warnings", "_prep_det_warnings", "_prep_config_json", "_project", "_partial"):
+    for _k in ("_prep_cash_flow", "_prep_planner_warnings", "_prep_project_warnings", "_prep_det_warnings", "_prep_config_json", "_prep_cached_scenario", "_project", "_partial"):
         globals().pop(_k, None)
     raise
 _partial_json
@@ -641,14 +715,20 @@ _partial_json
 const prepareCode = `
 ${PYTHON_SHARED_HELPERS}
 try:
+    _prep_scenario = str(MANTISSA_SCENARIO) if "MANTISSA_SCENARIO" in globals() else "mean"
+    _prep_stochastic = bool(MANTISSA_STOCHASTIC) if "MANTISSA_STOCHASTIC" in globals() else False
     _planner = _pool_get_planner(MANTISSA_CONFIG_JSON)
-    if globals().get("_prep_config_json") == MANTISSA_CONFIG_JSON and "_prep_cash_flow" in globals():
+    if (
+        globals().get("_prep_config_json") == MANTISSA_CONFIG_JSON
+        and globals().get("_prep_cached_scenario") == _prep_scenario
+        and "_prep_cash_flow" in globals()
+    ):
         _cash_flow = _prep_cash_flow
         _planner_warnings = _prep_planner_warnings
         _project_warnings = _prep_project_warnings
         _det_warnings = _prep_det_warnings
     else:
-        _project = _planner.project_cash_flow()
+        _project = _planner.project_cash_flow(scenario_name=_prep_scenario)
         _cash_flow = _pool_format_cash_flow(_planner, _project)
         _planner_warnings = list(_planner.model_warnings)
         _project_warnings = [message for row in _project for message in row.get("model_warnings", [])]
@@ -659,8 +739,11 @@ try:
 
     _prepared = MonteCarloEngine(_planner).prepare_run(
         num_simulations=int(MANTISSA_SIMS),
+        scenario=_prep_scenario,
         method=str(MANTISSA_METHOD),
         seed=int(MANTISSA_SEED),
+        stress_level=_planner.stress_level,
+        stochastic=_prep_stochastic,
     )
     _raw_shocks = _prepared.get("shocks")
     if _raw_shocks is None:
@@ -691,7 +774,8 @@ try:
 finally:
     for _k in (
         "_prep_cash_flow", "_prep_planner_warnings", "_prep_project_warnings",
-        "_prep_det_warnings", "_prep_config_json", "_project", "_partial",
+        "_prep_det_warnings", "_prep_config_json", "_prep_cached_scenario",
+        "_prep_scenario", "_prep_stochastic", "_project", "_partial",
         "_cash_flow", "_planner_warnings", "_project_warnings", "_det_warnings",
         "_prepared", "_raw_shocks", "_shocks_json", "_payload",
     ):
@@ -829,6 +913,8 @@ export const pyodidePool = {
     pyodide.globals.set("MANTISSA_SIMS", opts.simulations);
     pyodide.globals.set("MANTISSA_METHOD", opts.method);
     pyodide.globals.set("MANTISSA_SEED", opts.seed);
+    pyodide.globals.set("MANTISSA_SCENARIO", opts.scenario ?? "mean");
+    pyodide.globals.set("MANTISSA_STOCHASTIC", Boolean(opts.stochastic));
 
     if (progressive && onDeterministic) {
       const partialJson = (await pyodide.runPythonAsync(prepareDeterministicCode)) as string;

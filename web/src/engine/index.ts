@@ -15,6 +15,7 @@ export type {
   Engine,
   GoalOutcomes,
   Kpis,
+  MacroScenario,
   McMethod,
   McPercentilePoint,
   McResult,

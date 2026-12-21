@@ -50,7 +50,29 @@ export function TaxLedger({ rows, retirementYear, units }: TaxLedgerProps) {
   if (!firstRow) return <p class="muted">No annual rows available.</p>;
 
   const totalTaxes = rows.reduce((sum, r) => sum + r.taxes, 0);
-  const totalIncome = rows.reduce((sum, r) => sum + Math.max(0, r.income), 0);
+  const totalFed = rows.reduce((sum, r) => sum + (r.federalTax ?? 0), 0);
+  const totalState = rows.reduce((sum, r) => sum + (r.stateTax ?? 0), 0);
+  const totalPayroll = rows.reduce((sum, r) => sum + (r.payrollTax ?? 0), 0);
+  const totalIrmaa = rows.reduce((sum, r) => sum + (r.irmaaSurcharge ?? 0), 0);
+  const totalRmd = rows.reduce((sum, r) => sum + (r.rmdTotal ?? 0), 0);
+  const hasBreakdown = rows.some((r) => r.federalTax !== undefined);
+  const totalGrossInflows = rows.reduce(
+    (sum, r) =>
+      sum +
+      Math.max(0, r.income) +
+      Math.max(0, r.withdrawals ?? 0) +
+      Math.max(0, r.rothConversionsExecuted ?? 0),
+    0,
+  );
+  const annualRates = rows
+    .map((r) => r.effectiveTaxRate)
+    .filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0);
+  const avgEffectiveRate =
+    annualRates.length > 0
+      ? annualRates.reduce((sum, v) => sum + v, 0) / annualRates.length
+      : totalGrossInflows > 0
+        ? totalTaxes / totalGrossInflows
+        : null;
   const peakTaxRow = rows.reduce((best, r) => (r.taxes > best.taxes ? r : best), firstRow);
 
   function onPointerMove(e: PointerEvent) {
@@ -76,10 +98,20 @@ export function TaxLedger({ rows, retirementYear, units }: TaxLedgerProps) {
       <section class="panel">
         <h2>Annual taxes</h2>
         <p class="muted small">
-          Deterministic tax trajectory in {units}. Cumulative taxes: {fmtMoney(totalTaxes)} · Peak
-          tax year: {peakTaxRow.year} ({fmtMoney(peakTaxRow.taxes)}) · Average effective rate on
-          income: {totalIncome > 0 ? fmtPct(totalTaxes / totalIncome) : "—"}.
+          Deterministic tax trajectory in {units} (Live KPI strip shows Monte Carlo median).
+          Deterministic cumulative taxes: {fmtMoney(totalTaxes)} · Peak tax year: {peakTaxRow.year}{" "}
+          ({fmtMoney(peakTaxRow.taxes)}) · Mean annual effective tax rate:{" "}
+          {avgEffectiveRate !== null ? fmtPct(avgEffectiveRate) : "—"}.
         </p>
+        {hasBreakdown && (
+          <div class="tax-telemetry-strip">
+            <span class="pill">Federal: {fmtMoney(totalFed)}</span>
+            <span class="pill">State: {fmtMoney(totalState)}</span>
+            <span class="pill">Payroll: {fmtMoney(totalPayroll)}</span>
+            {totalIrmaa > 0 && <span class="pill">Lifetime IRMAA: {fmtMoney(totalIrmaa)}</span>}
+            {totalRmd > 0 && <span class="pill">Cumulative RMDs: {fmtMoney(totalRmd)}</span>}
+          </div>
+        )}
         <div class="chart-wrap" ref={wrapRef}>
           <svg
             width={width}
@@ -155,14 +187,42 @@ export function TaxLedger({ rows, retirementYear, units }: TaxLedgerProps) {
               title={`${cur.year} · age ${cur.primaryAge}${cur.filingStatus ? ` (${cur.filingStatus.toUpperCase()})` : ""}`}
               rows={[
                 { label: "Total taxes", value: fmtMoney(cur.taxes), color: "var(--series-taxes)" },
+                ...(cur.federalTax !== undefined
+                  ? [{ label: "Federal", value: fmtMoney(cur.federalTax) }]
+                  : []),
+                ...(cur.stateTax !== undefined && cur.stateTax > 0
+                  ? [{ label: "State", value: fmtMoney(cur.stateTax) }]
+                  : []),
+                ...(cur.payrollTax !== undefined && cur.payrollTax > 0
+                  ? [{ label: "Payroll (FICA)", value: fmtMoney(cur.payrollTax) }]
+                  : []),
+                ...(cur.marginalFederalRate !== undefined && cur.marginalFederalRate > 0
+                  ? [{ label: "Marginal fed rate", value: fmtPct(cur.marginalFederalRate) }]
+                  : []),
+                ...(cur.irmaaSurcharge !== undefined && cur.irmaaSurcharge > 0
+                  ? [{ label: "IRMAA surcharge", value: fmtMoney(cur.irmaaSurcharge) }]
+                  : []),
+                ...(cur.rmdTotal !== undefined && cur.rmdTotal > 0
+                  ? [{ label: "RMD withdrawn", value: fmtMoney(cur.rmdTotal) }]
+                  : []),
                 ...(cur.magiNominal !== undefined
                   ? [{ label: "MAGI (nominal)", value: fmtMoney(cur.magiNominal) }]
                   : []),
                 ...(cur.ordinaryIncomeNominal !== undefined
-                  ? [{ label: "Ordinary income", value: fmtMoney(cur.ordinaryIncomeNominal) }]
+                  ? [
+                      {
+                        label: "Ordinary income (nominal)",
+                        value: fmtMoney(cur.ordinaryIncomeNominal),
+                      },
+                    ]
                   : []),
                 ...(cur.capitalGainsNominal !== undefined && cur.capitalGainsNominal > 0
-                  ? [{ label: "Capital gains", value: fmtMoney(cur.capitalGainsNominal) }]
+                  ? [
+                      {
+                        label: "Capital gains (nominal)",
+                        value: fmtMoney(cur.capitalGainsNominal),
+                      },
+                    ]
                   : []),
                 ...(cur.acaSubsidy !== undefined && cur.acaSubsidy > 0
                   ? [
@@ -227,6 +287,8 @@ export function TaxLedger({ rows, retirementYear, units }: TaxLedgerProps) {
                 <th class="num-col">Income</th>
                 <th class="num-col">Spending</th>
                 <th class="num-col">Taxes</th>
+                {hasBreakdown && <th class="num-col">Fed / State / FICA</th>}
+                {hasBreakdown && <th class="num-col">RMD / IRMAA</th>}
                 <th class="num-col">Withdrawals</th>
                 <th class="num-col">Net flow</th>
                 <th class="num-col">Net worth</th>
@@ -235,7 +297,7 @@ export function TaxLedger({ rows, retirementYear, units }: TaxLedgerProps) {
             <tbody>
               {filtered.length === 0 ? (
                 <tr>
-                  <td colSpan={9} class="muted">
+                  <td colSpan={hasBreakdown ? 11 : 9} class="muted">
                     No matching years.
                   </td>
                 </tr>
@@ -252,6 +314,18 @@ export function TaxLedger({ rows, retirementYear, units }: TaxLedgerProps) {
                     <td class="num-col">{fmtMoney(row.income)}</td>
                     <td class="num-col">{fmtMoney(row.expenses)}</td>
                     <td class="num-col">{fmtMoney(row.taxes)}</td>
+                    {hasBreakdown && (
+                      <td class="num-col small">
+                        {fmtMoney(row.federalTax ?? 0)} / {fmtMoney(row.stateTax ?? 0)} /{" "}
+                        {fmtMoney(row.payrollTax ?? 0)}
+                      </td>
+                    )}
+                    {hasBreakdown && (
+                      <td class="num-col small">
+                        {row.rmdTotal ? fmtMoney(row.rmdTotal) : "—"} /{" "}
+                        {row.irmaaSurcharge ? fmtMoney(row.irmaaSurcharge) : "—"}
+                      </td>
+                    )}
                     <td class="num-col">
                       {row.withdrawals !== undefined ? fmtMoney(row.withdrawals) : "—"}
                     </td>

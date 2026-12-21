@@ -138,6 +138,21 @@ def validate_config(config: dict, strict: bool = False) -> ValidationResult:
             _date(result, person["retirement_date"], f"$.{key}.retirement_date")
         if "longevity_age" in person:
             _number(result, person["longevity_age"], f"$.{key}.longevity_age", 0, 130)
+        if "coverage_type" in person and person["coverage_type"] not in {"auto", "employer", "aca", "medicare", "none"}:
+            _issue(result, f"$.{key}.coverage_type", "must be one of auto, employer, aca, medicare, none")
+
+    if "guardrail_floor_pct" in config:
+        _number(result, config["guardrail_floor_pct"], "$.guardrail_floor_pct", 0.1, 1.0)
+    if "guardrail_ceiling_pct" in config:
+        _number(result, config["guardrail_ceiling_pct"], "$.guardrail_ceiling_pct", 1.0, 2.0)
+    if (
+        isinstance(config.get("guardrail_floor_pct"), (int, float))
+        and not isinstance(config.get("guardrail_floor_pct"), bool)
+        and isinstance(config.get("guardrail_ceiling_pct"), (int, float))
+        and not isinstance(config.get("guardrail_ceiling_pct"), bool)
+        and config["guardrail_floor_pct"] > config["guardrail_ceiling_pct"]
+    ):
+        _issue(result, "$.guardrail_floor_pct", "must be <= guardrail_ceiling_pct", code="range")
 
     if config.get("withdrawal_access_policy", "penalty_free") not in {"penalty_free", "unrestricted"}:
         _issue(result, "$.withdrawal_access_policy", "must be penalty_free or unrestricted")

@@ -132,8 +132,18 @@ async function settle(milliseconds = 700) {
 async function editName(value: string) {
   await act(async () => {
     const input = root.querySelector<HTMLInputElement>("#config-name");
+    if (!input) {
+      const summaryBtn = [...root.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("Summary & Household"),
+      );
+      summaryBtn?.click();
+    }
+  });
+  await act(async () => {
+    const input = root.querySelector<HTMLInputElement>("#config-name");
     if (!input) throw new Error("Missing editable plan name");
-    input.closest("details")!.open = true;
+    const details = input.closest("details");
+    if (details) details.open = true;
     input.value = value;
     input.dispatchEvent(new Event("change", { bubbles: true }));
   });

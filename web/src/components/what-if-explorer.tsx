@@ -34,6 +34,7 @@ export function buildVariantConfig(
   baseConfig: unknown,
   dimension: SweepDimension,
   param: number,
+  macroScenario: "optimistic" | "mean" | "pessimistic" = "mean",
 ): unknown {
   let next = clone(baseConfig);
   if (dimension === "retirement_shift") {
@@ -85,8 +86,16 @@ export function buildVariantConfig(
   } else if (dimension === "stress_level") {
     next = setPath(next, "stress_level", param);
   } else if (dimension === "equity_return") {
-    const baseReturn = Number(getPath(next, "economic.equity_real_return") ?? 0.06);
-    next = setPath(next, "economic.equity_real_return", Number((baseReturn + param).toFixed(4)));
+    const ratePath =
+      macroScenario === "optimistic"
+        ? "economic.equity_real_return_optimistic"
+        : macroScenario === "pessimistic"
+          ? "economic.equity_real_return_pessimistic"
+          : "economic.equity_real_return";
+    const defaultReturn =
+      macroScenario === "optimistic" ? 0.08 : macroScenario === "pessimistic" ? 0.04 : 0.06;
+    const baseReturn = Number(getPath(next, ratePath) ?? defaultReturn);
+    next = setPath(next, ratePath, Number((baseReturn + param).toFixed(4)));
   }
   return next;
 }
@@ -166,14 +175,18 @@ export function WhatIfExplorer({
       if (!engine.isReady()) await engine.bootstrap();
       const baseConfig = store.config.value;
       const spec = SWEEP_SPECS[dimension];
+      const activeScenario = store.scenario?.value ?? "mean";
+      const activeStochastic = Boolean(store.stochastic?.value);
       const opts = {
         simulations: sweepSims,
         method,
         seed,
+        ...(activeScenario !== "mean" ? { scenario: activeScenario } : {}),
+        ...(activeStochastic ? { stochastic: true } : {}),
       };
       const tasks = spec.points.map((pt) => ({
         pt,
-        variant: buildVariantConfig(baseConfig, dimension, pt.param),
+        variant: buildVariantConfig(baseConfig, dimension, pt.param, activeScenario),
       }));
       const slots: Array<SweepRow | undefined> = new Array(tasks.length);
       let aborted = false;
@@ -215,11 +228,15 @@ export function WhatIfExplorer({
       if (!engine.isReady()) await engine.bootstrap();
       const baseConfig = store.config.value;
       const target = Math.max(0.5, Math.min(1, targetRate / 100));
+      const activeScenario = store.scenario?.value ?? "mean";
+      const activeStochastic = Boolean(store.stochastic?.value);
       const evaluate = async (cfg: unknown) => {
         const res = await engine.run(cfg, {
           simulations: sweepSims,
           method,
           seed,
+          ...(activeScenario !== "mean" ? { scenario: activeScenario } : {}),
+          ...(activeStochastic ? { stochastic: true } : {}),
         });
         const rate = res.outcomes?.adjusted_spending_met_rate ?? res.kpis.successRate;
         return { res, rate };

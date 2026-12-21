@@ -9,8 +9,8 @@ interface CashFlowChartProps {
   retirementYear?: number;
 }
 
-const H = 376;
-const M = { top: 16, right: 16, bottom: 28, left: 56 };
+const H = 388;
+const M = { top: 28, right: 16, bottom: 28, left: 56 };
 const BARS_H = 180; // height of the diverging cash-flow area
 const GAP = 20; // gap between the two charts
 
@@ -136,9 +136,10 @@ export function CashFlowChart({ rows, retirementYear }: CashFlowChartProps) {
                 />
                 <text
                   x={xAt(index)}
-                  y={M.top + (marker.label === "Retirement" ? 12 : 26)}
+                  y={M.top - (marker.label === "Retirement" ? 4 : 15)}
                   text-anchor="middle"
                   font-size="11"
+                  fill="currentColor"
                 >
                   {marker.label}
                 </text>
@@ -205,12 +206,12 @@ export function CashFlowChart({ rows, retirementYear }: CashFlowChartProps) {
               y={yCf(v) + 3}
               text-anchor="end"
               font-size="10"
-              class="muted"
+              fill="currentColor"
             >
               {fmtMoney(v)}
             </text>
           ))}
-          <text x={M.left} y={M.top - 4} font-size="10" class="muted">
+          <text x={M.left} y={11} font-size="10" fill="currentColor">
             Cash flow: income above zero · spending + taxes below ($ / yr)
           </text>
         </g>
@@ -236,12 +237,12 @@ export function CashFlowChart({ rows, retirementYear }: CashFlowChartProps) {
               y={yNw(v) + 3}
               text-anchor="end"
               font-size="10"
-              class="muted"
+              fill="currentColor"
             >
               {fmtMoney(v)}
             </text>
           ))}
-          <text x={M.left} y={nwTop - 4} font-size="10" class="muted">
+          <text x={M.left} y={nwTop - 4} font-size="10" fill="currentColor">
             Net worth
           </text>
         </g>
@@ -261,7 +262,14 @@ export function CashFlowChart({ rows, retirementYear }: CashFlowChartProps) {
             const row = rows[i];
             if (!row) return null;
             return (
-              <text key={i} x={xAt(i)} y={H - 8} text-anchor="middle" font-size="10">
+              <text
+                key={i}
+                x={xAt(i)}
+                y={H - 8}
+                text-anchor="middle"
+                font-size="10"
+                fill="currentColor"
+              >
                 {row.year}
               </text>
             );

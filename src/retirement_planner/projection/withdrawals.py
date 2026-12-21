@@ -130,6 +130,7 @@ class WithdrawalEngine:
         self.owner_ages = {}
         self.sale_date = None
         self._withdrawals: List[WithdrawalResult] = []
+        self.last_rmds_by_account: Dict[str, float] = {}
         self.rmd_reference_balances = None
         self.rmd_year = None
         self.rules = rule_registry or RuleRegistry()
@@ -194,6 +195,7 @@ class WithdrawalEngine:
     def clear(self):
         """Reset withdrawals for a new year."""
         self._withdrawals = []
+        self.last_rmds_by_account = {}
 
     @staticmethod
     def calculate_rmd(account_balance: float, age: int) -> float:
@@ -329,6 +331,7 @@ class WithdrawalEngine:
             actual = min(amount, balance)
             gain = actual - self.cost_basis.debit_basis(account_id, actual)
             balances[account_id] = balance - actual
+            self.last_rmds_by_account[account_id] = self.last_rmds_by_account.get(account_id, 0.0) + actual
             self._withdrawals.append(
                 WithdrawalResult(
                     account_id=account_id,

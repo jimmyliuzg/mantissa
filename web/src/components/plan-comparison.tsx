@@ -1,4 +1,4 @@
-import type { McPercentilePoint, RunResult } from "@engine";
+import type { MacroScenario, McMethod, McPercentilePoint, RunResult } from "@engine";
 import { useState } from "preact/hooks";
 import { fmtMoney, fmtPct } from "../lib/format";
 
@@ -7,6 +7,9 @@ interface Baseline {
   result: RunResult;
   sims: number;
   seed: number;
+  method: McMethod;
+  macroScenario: MacroScenario;
+  stochastic: boolean;
 }
 
 export function PlanComparison({
@@ -15,6 +18,9 @@ export function PlanComparison({
   current,
   sims,
   seed,
+  method = "gaussian",
+  macroScenario = "mean",
+  stochastic = false,
   mcPending,
   onBaselineChange,
 }: {
@@ -23,6 +29,9 @@ export function PlanComparison({
   current: boolean;
   sims: number;
   seed: number;
+  method?: McMethod;
+  macroScenario?: MacroScenario;
+  stochastic?: boolean;
   mcPending?: boolean;
   onBaselineChange?: (percentiles: McPercentilePoint[]) => void;
 }) {
@@ -67,7 +76,7 @@ export function PlanComparison({
     v === null ? "Unassessed / not set" : money ? fmtMoney(v) : fmtPct(v);
 
   function saveBaseline() {
-    setBaseline({ name, result, sims, seed });
+    setBaseline({ name, result, sims, seed, method, macroScenario, stochastic });
     onBaselineChange?.(result.mc.yearlyPercentiles ?? []);
   }
 
@@ -77,26 +86,27 @@ export function PlanComparison({
   }
 
   return (
-    <section class="panel" aria-label="Compare a baseline">
-      <h2>Compare a change</h2>
+    <section class="panel" aria-label="Quick snapshot compare">
+      <h2>Quick snapshot compare</h2>
       <p class="muted small">
-        Save these results as a baseline, then edit retirement timing, spending or contributions.
-        The baseline median also overlays on the Monte Carlo fan chart.
+        Pin these results to see immediate deltas and a fan-chart overlay as you tweak inputs. Use{" "}
+        <strong>Scenario Manager</strong> in the sidebar to save and compare up to 5 named
+        scenarios.
       </p>
       <div class="plan-toolbar__group">
         <button class="btn" type="button" disabled={!current} onClick={saveBaseline}>
-          {baseline ? "Replace baseline with current results" : "Save results as baseline"}
+          {baseline ? "Update pinned snapshot" : "Pin current run to compare"}
         </button>
         {baseline && (
           <button class="btn" type="button" onClick={clearBaseline}>
-            Clear baseline
+            Clear pinned snapshot
           </button>
         )}
       </div>
       {baseline && (
         <>
           <p class="small">
-            Baseline: <strong>{baseline.name}</strong> · {baseline.sims.toLocaleString()}{" "}
+            Pinned snapshot: <strong>{baseline.name}</strong> · {baseline.sims.toLocaleString()}{" "}
             simulations · seed {baseline.seed}.
           </p>
           {!current && (
@@ -104,9 +114,14 @@ export function PlanComparison({
               Current inputs changed. Run the projection to compare the latest inputs.
             </output>
           )}
-          {(baseline.sims !== sims || baseline.seed !== seed) && (
+          {(baseline.sims !== sims ||
+            baseline.seed !== seed ||
+            baseline.method !== method ||
+            baseline.macroScenario !== macroScenario ||
+            baseline.stochastic !== stochastic) && (
             <p class="error small">
-              Simulation count or seed differs; use the same settings for a more useful comparison.
+              Simulation settings (count, seed, return model, macro preset, or mortality mode)
+              differ; use the same settings for a more useful comparison.
             </p>
           )}
           <div class="table-wrap">

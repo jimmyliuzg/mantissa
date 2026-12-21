@@ -6,6 +6,7 @@ interface KpiRowProps {
   kpis: Kpis;
   outcomes?: GoalOutcomes;
   mcPending?: boolean;
+  compactOverview?: boolean;
 }
 
 type KpiItem = {
@@ -14,7 +15,12 @@ type KpiItem = {
   tone?: "good" | "warn" | "bad" | "neutral";
 };
 
-export function KpiRow({ kpis, outcomes, mcPending = false }: KpiRowProps) {
+export function KpiRow({
+  kpis,
+  outcomes,
+  mcPending = false,
+  compactOverview = false,
+}: KpiRowProps) {
   const pendingValue = "Calculating…";
   const headlineFinancials: KpiItem[] = [
     {
@@ -153,6 +159,48 @@ export function KpiRow({ kpis, outcomes, mcPending = false }: KpiRowProps) {
       ))}
     </ul>
   );
+
+  if (compactOverview && outcomes) {
+    const overviewCards: KpiItem[] = [
+      {
+        label: "Planned spending met without cuts",
+        value: mcPending ? pendingValue : fmtPct(outcomes.planned_spending_met_rate),
+        tone: mcPending ? "neutral" : successTone(outcomes.planned_spending_met_rate),
+      },
+      {
+        label: "After-estate legacy target met",
+        value: mcPending
+          ? pendingValue
+          : outcomes.legacy_target_base_year > 0
+            ? fmtPct(outcomes.legacy_target_met_rate)
+            : "No target set",
+        tone: mcPending
+          ? "neutral"
+          : outcomes.legacy_target_base_year > 0
+            ? successTone(outcomes.legacy_target_met_rate)
+            : "neutral",
+      },
+      {
+        label: "P10 final net worth",
+        value: mcPending ? pendingValue : fmtMoney(kpis.p10FinalNetWorth),
+        tone: "neutral",
+      },
+      {
+        label: "P90 final net worth",
+        value: mcPending ? pendingValue : fmtMoney(kpis.p90FinalNetWorth),
+        tone: mcPending ? "neutral" : "good",
+      },
+    ];
+    return (
+      <>
+        {cards(overviewCards)}
+        <details class="kpi-more">
+          <summary>Spending cuts, access details and compatibility metrics</summary>
+          {cards(detailedMetrics, true)}
+        </details>
+      </>
+    );
+  }
 
   return (
     <>

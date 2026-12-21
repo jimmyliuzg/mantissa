@@ -119,7 +119,15 @@ export function SocialSecurityExplorer({
     setEvaluated([]);
     try {
       if (!engine.isReady()) await engine.bootstrap();
-      const opts = { simulations: evalSims, method, seed };
+      const activeScenario = store.scenario?.value ?? "mean";
+      const activeStochastic = Boolean(store.stochastic?.value);
+      const opts = {
+        simulations: evalSims,
+        method,
+        seed,
+        ...(activeScenario !== "mean" ? { scenario: activeScenario } : {}),
+        ...(activeStochastic ? { stochastic: true } : {}),
+      };
       const tasks = presets.map((preset) => {
         let next = JSON.parse(JSON.stringify(config));
         next = setPath(next, "social_security.primary_claiming_age", preset.primaryAge);

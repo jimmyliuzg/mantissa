@@ -1,4 +1,10 @@
-import { type McMethod, type RunResult, engine } from "@engine";
+import {
+  type MacroScenario,
+  type McMethod,
+  type RunOptions,
+  type RunResult,
+  engine,
+} from "@engine";
 import { type Signal, signal } from "@preact/signals";
 import { getPath, setPath } from "../lib/config-edit";
 import { saveDraft } from "../lib/drafts";
@@ -14,6 +20,8 @@ export interface PlanStore {
   config: Signal<unknown>;
   sims: Signal<number>;
   method: Signal<McMethod>;
+  scenario: Signal<MacroScenario>;
+  stochastic: Signal<boolean>;
   readonly seed: number;
   state: Signal<EngineState>;
   isCurrent: Signal<boolean>;
@@ -22,8 +30,11 @@ export interface PlanStore {
   setConfigField(path: string, value: unknown): void;
   removeConfigField(path: string): void;
   replaceConfig(config: unknown): void;
+  loadScenarioConfig(config: unknown, resetHistory?: boolean): void;
   setSims(n: number): void;
   setMethod(m: McMethod): void;
+  setScenario(s: MacroScenario): void;
+  setStochastic(v: boolean): void;
   setSeed(n: number): void;
   bootstrap(): Promise<void>;
   rerun(): Promise<void>;
@@ -37,16 +48,21 @@ export function createPlanStore(
   initialSims = 1000,
   initialSeed = 42,
   initialMethod: McMethod = "gaussian",
+  initialScenario: MacroScenario = "mean",
+  initialStochastic = false,
 ): PlanStore {
   const config = signal(initial);
   const sims = signal(initialSims);
   const seedSignal = signal(initialSeed);
   const method = signal<McMethod>(initialMethod);
+  const scenario = signal<MacroScenario>(initialScenario);
+  const stochastic = signal<boolean>(initialStochastic);
   const state = signal<EngineState>({ kind: "idle" });
   const isCurrent = signal(false);
   const canUndo = signal(false);
   const draftSaved = signal(true);
   const history: unknown[] = [];
+  let resetTarget = initial;
   let revision = 0;
   let requested = 0;
   let completed = 0;
@@ -54,7 +70,11 @@ export function createPlanStore(
   let active: Promise<void> | null = null;
 
   function save() {
-    draftSaved.value = saveDraft(config.value, sims.value, seedSignal.value);
+    draftSaved.value = saveDraft(config.value, sims.value, seedSignal.value, {
+      method: method.value,
+      scenario: scenario.value,
+      stochastic: stochastic.value,
+    });
   }
   function replaceConfig(next: unknown) {
     if (JSON.stringify(next) === JSON.stringify(config.value)) return;
@@ -83,6 +103,17 @@ export function createPlanStore(
     // JSON serialization removes undefined optional values from downloads and drafts.
     replaceConfig(JSON.parse(JSON.stringify(setPath(config.value, path, undefined))));
   }
+  function loadScenarioConfig(next: unknown, resetHistory = true) {
+    if (resetHistory) {
+      history.length = 0;
+      canUndo.value = false;
+      resetTarget = next;
+    }
+    config.value = next;
+    revision++;
+    isCurrent.value = false;
+    save();
+  }
   function setSims(n: number) {
     if (sims.value === n) return;
     sims.value = n;
@@ -93,6 +124,20 @@ export function createPlanStore(
   function setMethod(m: McMethod) {
     if (method.value === m) return;
     method.value = m;
+    revision++;
+    isCurrent.value = false;
+    save();
+  }
+  function setScenario(s: MacroScenario) {
+    if (scenario.value === s) return;
+    scenario.value = s;
+    revision++;
+    isCurrent.value = false;
+    save();
+  }
+  function setStochastic(v: boolean) {
+    if (stochastic.value === v) return;
+    stochastic.value = v;
     revision++;
     isCurrent.value = false;
     save();
@@ -113,7 +158,7 @@ export function createPlanStore(
     save();
   }
   function reset() {
-    replaceConfig(initial);
+    replaceConfig(resetTarget);
   }
   async function runLoop(myGeneration: number) {
     while (completed < requested && myGeneration === generation) {
@@ -123,6 +168,8 @@ export function createPlanStore(
       const count = sims.value;
       const activeMethod = method.value;
       const activeSeed = seedSignal.value;
+      const activeScenario = scenario.value;
+      const activeStochastic = stochastic.value;
       const t0 = performance.now();
       try {
         if (!engine.isReady()) {
@@ -135,10 +182,12 @@ export function createPlanStore(
           continue;
         }
         state.value = { kind: "running" };
-        const opts = {
+        const opts: RunOptions = {
           simulations: count,
           method: activeMethod,
           seed: activeSeed,
+          ...(activeScenario !== "mean" ? { scenario: activeScenario } : {}),
+          ...(activeStochastic ? { stochastic: true } : {}),
         };
         const result =
           typeof engine.runProgressive === "function"
@@ -190,6 +239,8 @@ export function createPlanStore(
     config,
     sims,
     method,
+    scenario,
+    stochastic,
     get seed() {
       return seedSignal.value;
     },
@@ -198,10 +249,13 @@ export function createPlanStore(
     canUndo,
     draftSaved,
     replaceConfig,
+    loadScenarioConfig,
     setConfigField,
     removeConfigField,
     setSims,
     setMethod,
+    setScenario,
+    setStochastic,
     setSeed,
     undo,
     reset,

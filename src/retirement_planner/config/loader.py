@@ -73,6 +73,7 @@ def load_scenario_from_dict(config: Dict[str, Any]) -> Tuple[Scenario, Dict[str,
         birth_date=date.fromisoformat(primary_cfg["birth_date"]),
         retirement_date=date.fromisoformat(primary_cfg["retirement_date"]),
         longevity_age=primary_cfg.get("longevity_age", 90),
+        coverage_type=primary_cfg.get("coverage_type", "auto"),
     )
 
     spouse = None
@@ -82,6 +83,7 @@ def load_scenario_from_dict(config: Dict[str, Any]) -> Tuple[Scenario, Dict[str,
             birth_date=date.fromisoformat(spouse_cfg["birth_date"]),
             retirement_date=date.fromisoformat(spouse_cfg["retirement_date"]),
             longevity_age=spouse_cfg.get("longevity_age", 90),
+            coverage_type=spouse_cfg.get("coverage_type", "auto"),
         )
 
     # Parse accounts
@@ -459,6 +461,8 @@ def load_scenario_from_dict(config: Dict[str, Any]) -> Tuple[Scenario, Dict[str,
         surplus_account_id=config.get("surplus_account_id"),
         withdrawal_strategy=config.get("withdrawal_strategy", "fixed"),
         withdrawal_rate=config.get("withdrawal_rate", 0.04),
+        guardrail_floor_pct=config.get("guardrail_floor_pct", 0.90),
+        guardrail_ceiling_pct=config.get("guardrail_ceiling_pct", 1.10),
         survivor_expense_ratio=config.get("survivor_expense_ratio", 0.75),
         monetary_convention=MonetaryConvention(config.get("monetary_convention", "real")),
         start_year=config.get("start_year"),

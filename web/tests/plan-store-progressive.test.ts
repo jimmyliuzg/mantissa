@@ -569,13 +569,24 @@ describe("mcPending UI components", () => {
     await vi.waitFor(() => expect(mockEngine.runProgressive).toHaveBeenCalledTimes(1));
     expect(host.textContent).toContain("Legacy target ($250.0k)");
 
-    // Update legacy_goal via the config drawer input and wait for debounced rerun
+    // Update legacy_goal via My Plan > Summary & Household, then return to Overview
+    await act(async () => {
+      const summaryBtn = [...host.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("Summary & Household"),
+      );
+      summaryBtn?.click();
+    });
     await act(async () => {
       const legacyInput = host.querySelector<HTMLInputElement>("#config-legacy_goal");
       if (!legacyInput) throw new Error("Missing #config-legacy_goal input");
-      legacyInput.closest("details")!.open = true;
       legacyInput.value = "900000";
       legacyInput.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {
+      const overviewBtn = [...host.querySelectorAll("button")].find(
+        (b) => b.textContent?.trim() === "Overview",
+      );
+      overviewBtn?.click();
     });
 
     await act(async () => {

@@ -224,12 +224,12 @@ a {
 }
 
 .app {
-  max-width: 1240px;
+  max-width: 1380px;
   margin: 0 auto;
-  padding: var(--sp-16) var(--sp-20);
+  padding: var(--sp-14) var(--sp-20);
 }
 .app > main {
-  margin-top: var(--sp-20);
+  margin-top: var(--sp-14);
 }
 
 /* ---- Top bar ---- */

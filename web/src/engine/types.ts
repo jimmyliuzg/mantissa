@@ -9,6 +9,7 @@
  */
 
 export type McMethod = "gaussian" | "historical";
+export type MacroScenario = "optimistic" | "mean" | "pessimistic";
 
 export interface RunOptions {
   /** Number of MC simulations. UI should cap at 5000 in v1. */
@@ -17,6 +18,10 @@ export interface RunOptions {
   method: McMethod;
   /** RNG seed. Use a stable seed for share-link reproducibility. */
   seed: number;
+  /** Macro economic preset (default: "mean"). */
+  scenario?: MacroScenario;
+  /** Whether to sample stochastic mortality lifetimes (default: false). */
+  stochastic?: boolean;
 }
 
 export interface Kpis {
@@ -81,6 +86,24 @@ export interface CashFlowRow {
   filingStatus?: string;
   estateTax?: number;
   netWorthAfterEstate?: number | null;
+  federalTax?: number;
+  federalOrdinaryTax?: number;
+  federalLtcgTax?: number;
+  amtTax?: number;
+  niitTax?: number;
+  stateTax?: number;
+  payrollTax?: number;
+  effectiveTaxRate?: number;
+  marginalFederalRate?: number;
+  rmdTotal?: number;
+  rmdByAccount?: Record<string, number>;
+  rothConversionsExecuted?: number;
+  rothConversionsByAccount?: Record<string, number>;
+  irmaaSurcharge?: number;
+  irmaaMagiLookbackNominal?: number;
+  effectiveEquityPct?: number;
+  investmentGrowthByAccount?: Record<string, number>;
+  accountBalances?: Record<string, number>;
 }
 
 export interface McPercentilePoint {
