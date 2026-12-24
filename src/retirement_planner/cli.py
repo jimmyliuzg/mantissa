@@ -551,6 +551,322 @@ def sensitivity(config, variable, values, simulations, output):
         click.echo(f"Results saved to {output}")
 
 
+@main.command(name="roth-explore")
+@click.option("--config", "-c", required=True, type=click.Path(exists=True))
+@click.option(
+    "--objective",
+    default="fill_bracket",
+    type=click.Choice(["highest_estate", "lowest_taxes", "fill_bracket", "irmaa_limit"]),
+)
+@click.option("--target-bracket", default=0.22, type=float)
+@click.option("--irmaa-tier", default=1, type=int)
+@click.option("--tax-source", default="taxable", type=click.Choice(["taxable", "pre_tax"]))
+@click.option("--start-year", default=None, type=int)
+@click.option("--end-year", default=None, type=int)
+@click.option("--max-annual", default=0.0, type=float)
+@click.option("--source-account", default=None, type=str)
+@click.option("--target-account", default=None, type=str)
+@click.option("--format", "-f", "fmt", default="table", type=click.Choice(["json", "table"]))
+@click.option("--output", "-o", default=None, type=click.Path())
+def roth_explore(
+    config,
+    objective,
+    target_bracket,
+    irmaa_tier,
+    tax_source,
+    start_year,
+    end_year,
+    max_annual,
+    source_account,
+    target_account,
+    fmt,
+    output,
+):
+    """Optimize a multi-year Roth conversion schedule."""
+    from .roth_explorer import optimize_roth_conversions
+
+    planner = RetirementPlanner.from_config(config)
+    res = optimize_roth_conversions(
+        planner,
+        objective=objective,
+        target_bracket=target_bracket,
+        irmaa_tier=irmaa_tier,
+        tax_source=tax_source,
+        start_year=start_year,
+        end_year=end_year,
+        max_annual_amount=max_annual,
+        source_account=source_account,
+        target_account=target_account,
+    )
+    if fmt == "json":
+        content = json.dumps(res, indent=2, default=str)
+    else:
+        s = res["summary"]
+        rows = [
+            [
+                item["year"],
+                item["age"],
+                item["filing_status"],
+                _fmt_money(item["conversion_amount"]),
+                f"{item['withholding_rate'] * 100:.1f}%",
+                f"{item['estimated_marginal_rate'] * 100:.1f}%",
+            ]
+            for item in res["schedule"]
+        ]
+        header = (
+            f"Roth Explorer ({objective}, tax_source={tax_source}): "
+            f"Total Converted {_fmt_money(s['total_converted'])} | "
+            f"Lifetime Taxes {_fmt_money(s['lifetime_taxes_before'])} -> {_fmt_money(s['lifetime_taxes_after'])} | "
+            f"Estate {_fmt_money(s['estate_value_before'])} -> {_fmt_money(s['estate_value_after'])}"
+        )
+        tbl = (
+            tabulate(
+                rows,
+                headers=["Year", "Age", "Status", "Conversion", "Withholding", "Marg Rate"],
+                tablefmt="rounded_grid",
+            )
+            if rows
+            else "No conversions scheduled."
+        )
+        content = f"{header}\n{tbl}"
+    _write_output(content, output)
+
+
+@main.command(name="guardrails")
+@click.option("--config", "-c", required=True, type=click.Path(exists=True))
+@click.option("--floor", "floor_pct", default=None, type=float)
+@click.option("--ceiling", "ceiling_pct", default=None, type=float)
+@click.option("--format", "-f", "fmt", default="table", type=click.Choice(["json", "table"]))
+@click.option("--output", "-o", default=None, type=click.Path())
+def guardrails(config, floor_pct, ceiling_pct, fmt, output):
+    """Compute Guyton-Klinger spending guardrails and safe monthly spending."""
+    from .guardrails import compute_spending_guardrails
+
+    planner = RetirementPlanner.from_config(config)
+    res = compute_spending_guardrails(planner, floor_pct=floor_pct, ceiling_pct=ceiling_pct)
+    if fmt == "json":
+        content = json.dumps(res, indent=2, default=str)
+    else:
+        rows = [
+            ["Retirement Year", res["retirement_year"]],
+            ["Initial Retirement Portfolio", _fmt_money(res["initial_retirement_portfolio"])],
+            ["Planned Monthly Spending", _fmt_money(res["planned_monthly_spending"])],
+            ["Safe Monthly Spending", _fmt_money(res["safe_monthly_spending"])],
+            ["Initial Withdrawal Rate", f"{res['initial_withdrawal_rate'] * 100:.2f}%"],
+            ["Average Withdrawal Rate", f"{res['average_withdrawal_rate'] * 100:.2f}%"],
+            ["Lower Guardrail", res["lower_guardrail"]["rule_text"]],
+            ["Upper Guardrail", res["upper_guardrail"]["rule_text"]],
+        ]
+        content = tabulate(rows, headers=["Metric", "Value"], tablefmt="rounded_grid")
+    _write_output(content, output)
+
+
+@main.command(name="market-risk")
+@click.option("--config", "-c", required=True, type=click.Path(exists=True))
+@click.option(
+    "--scenario",
+    "scenario_id",
+    default="early_retirement_crash",
+    type=click.Choice([
+        "dot_com_bear",
+        "global_financial_crisis",
+        "high_inflation",
+        "early_retirement_crash",
+        "lost_decade",
+        "custom",
+    ]),
+)
+@click.option("--start-year", default=None, type=int)
+@click.option("--drop-pct", default=0.35, type=float)
+@click.option("--duration-years", default=3, type=int)
+@click.option("--recovery-years", default=3, type=int)
+@click.option("--exclude-accounts", default="", type=str)
+@click.option("--simulations", default=0, type=int)
+@click.option("--seed", default=42, type=int)
+@click.option("--format", "-f", "fmt", default="table", type=click.Choice(["json", "table"]))
+@click.option("--output", "-o", default=None, type=click.Path())
+def market_risk(
+    config,
+    scenario_id,
+    start_year,
+    drop_pct,
+    duration_years,
+    recovery_years,
+    exclude_accounts,
+    simulations,
+    seed,
+    fmt,
+    output,
+):
+    """Run a market crash / sequence-of-returns stress test."""
+    from .market_risk import run_market_risk_stress
+
+    planner = RetirementPlanner.from_config(config)
+    excl = [x.strip() for x in exclude_accounts.split(",") if x.strip()]
+    custom_downturn = (
+        {
+            "drop_pct": drop_pct,
+            "duration_years": duration_years,
+            "recovery_years": recovery_years,
+        }
+        if scenario_id == "custom"
+        else None
+    )
+    res = run_market_risk_stress(
+        planner,
+        scenario_id=scenario_id,
+        custom_downturn=custom_downturn,
+        start_year=start_year,
+        exclude_accounts=excl,
+        simulations=simulations,
+        seed=seed,
+    )
+    if fmt == "json":
+        content = json.dumps(res, indent=2, default=str)
+    else:
+        s = res["summary"]
+        rows = [
+            ["Scenario", res["scenario_name"]],
+            ["Start Year", res["start_year"]],
+            ["Final NW Delta", _fmt_money(s["final_nw_delta"])],
+            ["Worst NW Gap", _fmt_money(s["min_nw_delta"])],
+            ["Worst Drawdown", f"{s['worst_year_drawdown_pct'] * 100:.1f}%"],
+            ["First Shortfall Year", s["first_shortfall_year"] or "None"],
+            ["Recovered Year", s["recovered_year"] or "Unrecovered"],
+        ]
+        if s.get("stressed_success_rate") is not None:
+            rows.append(["Stressed MC Success", f"{s['stressed_success_rate'] * 100:.1f}%"])
+        content = tabulate(rows, headers=["Metric", "Value"], tablefmt="rounded_grid")
+    _write_output(content, output)
+
+
+@main.command(name="solve")
+@click.option("--config", "-c", required=True, type=click.Path(exists=True))
+@click.option(
+    "--lever",
+    required=True,
+    type=click.Choice(["spending", "retirement", "savings"]),
+)
+@click.option("--target-success", default=0.90, type=float)
+@click.option("--simulations", default=200, type=int)
+@click.option("--method", default="gaussian", type=click.Choice(["gaussian", "historical"]))
+@click.option("--seed", default=42, type=int)
+@click.option("--format", "-f", "fmt", default="table", type=click.Choice(["json", "table"]))
+@click.option("--output", "-o", default=None, type=click.Path())
+def solve(config, lever, target_success, simulations, method, seed, fmt, output):
+    """Reverse-solve for spending, retirement age, or savings rate."""
+    from .solver_api import solve_plan_goal
+
+    planner = RetirementPlanner.from_config(config)
+    res = solve_plan_goal(
+        planner,
+        lever=lever,
+        target_success=target_success,
+        simulations=simulations,
+        method=method,
+        seed=seed,
+    )
+    if fmt == "json":
+        content = json.dumps(res, indent=2, default=str)
+    else:
+        rows = [
+            ["Lever", res["lever"]],
+            ["Solved Value", res["lever_value"]],
+            ["Baseline Success", f"{res['baseline_success_rate'] * 100:.1f}%"],
+            ["Actual Success", f"{res['actual_success_rate'] * 100:.1f}%"],
+            ["Target Success", f"{res['target_success_rate'] * 100:.1f}%"],
+            ["Converged", res["converged"]],
+            ["Message", res["message"]],
+        ]
+        content = tabulate(rows, headers=["Field", "Value"], tablefmt="rounded_grid")
+    _write_output(content, output)
+
+
+@main.command(name="debt-payoff")
+@click.option("--config", "-c", required=True, type=click.Path(exists=True))
+@click.option("--extra-monthly", default=0.0, type=float)
+@click.option("--include-mortgages", is_flag=True, default=False)
+@click.option("--format", "-f", "fmt", default="table", type=click.Choice(["json", "table"]))
+@click.option("--output", "-o", default=None, type=click.Path())
+def debt_payoff(config, extra_monthly, include_mortgages, fmt, output):
+    """Compare Current, Avalanche, and Snowball debt payoff strategies."""
+    from .debt_payoff import debt_payoff_compare
+
+    planner = RetirementPlanner.from_config(config)
+    res = debt_payoff_compare(
+        debts=list(planner.scenario.debts),
+        mortgages=list(planner.scenario.mortgages),
+        extra_monthly=extra_monthly,
+        include_mortgages=include_mortgages,
+        start_year=planner.start_year,
+    )
+    if fmt == "json":
+        content = json.dumps(res, indent=2, default=str)
+    else:
+        rows = []
+        for name in ("current", "avalanche", "snowball"):
+            s = res["strategies"][name]
+            rows.append([
+                name.title(),
+                s["months_to_payoff"],
+                s["payoff_year"] or "Unpaid @ 600mo",
+                _fmt_money(s["total_interest"]),
+                _fmt_money(s["interest_saved_vs_current"]),
+                s["months_saved_vs_current"],
+            ])
+        content = tabulate(
+            rows,
+            headers=["Strategy", "Months", "Payoff Year", "Total Interest", "Interest Saved", "Months Saved"],
+            tablefmt="rounded_grid",
+        )
+    _write_output(content, output)
+
+
+@main.command(name="holdings-analyze")
+@click.option("--config", "-c", required=True, type=click.Path(exists=True))
+@click.option("--csv", "csv_path", default=None, type=click.Path(exists=True))
+@click.option("--target-equity", default=None, type=float)
+@click.option("--format", "-f", "fmt", default="table", type=click.Choice(["json", "table"]))
+@click.option("--output", "-o", default=None, type=click.Path())
+def holdings_analyze(config, csv_path, target_equity, fmt, output):
+    """Analyze holdings asset mix, fee drag, concentration, and asset location."""
+    from .holdings import analyze_holdings, parse_holdings_csv
+
+    planner = RetirementPlanner.from_config(config)
+    parsed = []
+    if csv_path:
+        default_acct = next(
+            (
+                a.id
+                for a in planner.scenario.accounts
+                if a.account_type not in {"real_estate", "vehicle"}
+            ),
+            "brokerage",
+        )
+        csv_text = Path(csv_path).read_text(encoding="utf-8")
+        parsed = parse_holdings_csv(csv_text, default_account_id=default_acct)
+
+    res = analyze_holdings(
+        holdings=parsed,
+        accounts=list(planner.scenario.accounts),
+        target_equity_pct=target_equity,
+    )
+    if fmt == "json":
+        content = json.dumps(res, indent=2, default=str)
+    else:
+        fd = res["fee_drag"]
+        rows = [
+            ["Total Value", _fmt_money(res["total_value"])],
+            ["Effective Equity %", f"{res['effective_equity_pct'] * 100:.1f}%"],
+            ["Weighted Expense Ratio", f"{fd['weighted_expense_ratio'] * 100:.3f}%"],
+            ["Annual Fee Dollars", _fmt_money(fd["annual_fee_dollars"])],
+            ["10-Yr Projected Fee Drag", _fmt_money(fd["projected_10yr_fee_drag"])],
+            ["Max Single Weight", f"{res['concentration']['max_single_weight_pct'] * 100:.1f}%"],
+        ]
+        content = tabulate(rows, headers=["Metric", "Value"], tablefmt="rounded_grid")
+    _write_output(content, output)
+
+
 # ---------------------------------------------------------------------------
 # Internal helpers for report export
 # ---------------------------------------------------------------------------

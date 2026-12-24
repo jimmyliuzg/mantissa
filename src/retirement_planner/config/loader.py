@@ -11,6 +11,7 @@ from ..models import (
     Account,
     AgeEvent,
     Bonus,
+    Debt,
     Dependent,
     EconomicAssumptions,
     EquityComp,
@@ -18,10 +19,12 @@ from ..models import (
     GlidepathConfig,
     HousingEvent,
     IncomeStream,
+    LTCConfig,
     MonetaryConvention,
     Mortgage,
     Person,
     RefresherPolicy,
+    ReverseMortgage,
     RolloverEvent,
     RothConversion,
     RSUGrant,
@@ -135,7 +138,12 @@ def load_scenario_from_dict(config: Dict[str, Any]) -> Tuple[Scenario, Dict[str,
                 qualified_dividend_share=acc_config.get("qualified_dividend_share", 0.0),
                 reinvest_distributions=acc_config.get("reinvest_distributions", True),
                 is_depreciating=acc_config.get("is_depreciating", acc_config["type"] == "vehicle"),
-                liquid=acc_config.get("liquid", True),
+                liquid=acc_config.get("liquid", acc_config["type"] != "business"),
+                exclude_from_withdrawals=acc_config.get("exclude_from_withdrawals", False),
+                early_withdrawal_exempt=acc_config.get("early_withdrawal_exempt", False),
+                turnover_pct=acc_config.get("turnover_pct", 0.0),
+                inherited_start_year=acc_config.get("inherited_start_year"),
+                holdings=acc_config.get("holdings", []),
             )
         )
 
@@ -255,6 +263,11 @@ def load_scenario_from_dict(config: Dict[str, Any]) -> Tuple[Scenario, Dict[str,
                 UserWarning,
             )
 
+        stream_type = ic.get("stream_type", "w2")
+        is_w2 = ic.get("is_w2", stream_type == "w2")
+        if stream_type in {"pension", "annuity", "passive", "rental"} and "is_w2" not in ic:
+            is_w2 = False
+
         income_streams.append(
             IncomeStream(
                 id=ic["id"],
@@ -264,13 +277,15 @@ def load_scenario_from_dict(config: Dict[str, Any]) -> Tuple[Scenario, Dict[str,
                 start_date=date.fromisoformat(ic["start_date"]),
                 end_date=date.fromisoformat(ic["end_date"]),
                 growth_rate=ic.get("growth_rate", 0.0),
-                is_w2=ic.get("is_w2", True),
+                is_w2=is_w2,
                 is_passive=ic.get("is_passive", False),
                 is_ss=ic.get("is_ss", False),
                 goes_to_account=ic.get("goes_to_account", ""),
                 base_salary=base_salary,
                 bonus=bonus,
                 equity=equity,
+                stream_type=stream_type,
+                survivor_benefit_pct=ic.get("survivor_benefit_pct", 0.0),
             )
         )
 
@@ -303,6 +318,7 @@ def load_scenario_from_dict(config: Dict[str, Any]) -> Tuple[Scenario, Dict[str,
                 funding_account=ec.get("funding_account", ""),
                 payment_kind=ec.get("payment_kind", "cash"),
                 hsa_qualified=ec.get("hsa_qualified", False),
+                repeat_every_years=ec.get("repeat_every_years"),
             )
         )
 
@@ -362,6 +378,7 @@ def load_scenario_from_dict(config: Dict[str, Any]) -> Tuple[Scenario, Dict[str,
             mortgage_deduction_kind=he.get("mortgage_deduction_kind", "none"),
             deductible_debt_limit=he.get("deductible_debt_limit", 750_000),
             ca_deductible_debt_limit=he.get("ca_deductible_debt_limit", 1_000_000),
+            new_state=(he["new_state"].strip().upper() if he.get("new_state") else None),
         )
         for he in config.get("housing_events", [])
     ]
@@ -375,6 +392,7 @@ def load_scenario_from_dict(config: Dict[str, Any]) -> Tuple[Scenario, Dict[str,
             start_date=date.fromisoformat(rc["start_date"]),
             end_date=date.fromisoformat(rc["end_date"]),
             annual_amount=rc["annual_amount"],
+            withholding_rate=rc.get("withholding_rate", 0.0),
         )
         for rc in config.get("roth_conversions", [])
     ]
@@ -424,7 +442,68 @@ def load_scenario_from_dict(config: Dict[str, Any]) -> Tuple[Scenario, Dict[str,
         spouse_benefit_at_67=ss_config.get("spouse_benefit_at_67", 2500),
         spouse_claiming_age=ss_config.get("spouse_claiming_age", 67),
         cola_rate=ss_config.get("cola_rate", economic.ss_cola),
+        spousal_topup_enabled=ss_config.get("spousal_topup_enabled", False),
+        benefit_reduction_pct=ss_config.get("benefit_reduction_pct", 0.0),
+        benefit_reduction_year=ss_config.get("benefit_reduction_year"),
     )
+
+    debts = [
+        Debt(
+            id=dc["id"],
+            name=dc.get("name", dc["id"]),
+            debt_type=dc.get("debt_type", "personal"),
+            balance=dc.get("balance", 0.0),
+            interest_rate=dc.get("interest_rate", 0.06),
+            monthly_payment=dc.get("monthly_payment", 0.0),
+            start_date=(
+                date.fromisoformat(dc["start_date"])
+                if dc.get("start_date")
+                else date(2025, 1, 1)
+            ),
+            end_date=(
+                date.fromisoformat(dc["end_date"])
+                if dc.get("end_date")
+                else None
+            ),
+            minimum_payment=dc.get("minimum_payment"),
+            is_tax_deductible=dc.get("is_tax_deductible", False),
+        )
+        for dc in config.get("debts", [])
+    ]
+
+    reverse_mortgages = [
+        ReverseMortgage(
+            id=rm["id"],
+            name=rm.get("name", "HECM Line of Credit"),
+            property_id=rm.get("property_id", ""),
+            enabled=rm.get("enabled", True),
+            start_year=rm.get("start_year", 2026),
+            initial_principal_limit=rm.get("initial_principal_limit", 0.0),
+            ltv_pct=rm.get("ltv_pct", 0.50),
+            interest_rate=rm.get("interest_rate", 0.065),
+            mip_rate=rm.get("mip_rate", 0.005),
+            annual_draw=rm.get("annual_draw", 0.0),
+            use_as_liquidity_backstop=rm.get("use_as_liquidity_backstop", True),
+            credit_line_growth=rm.get("credit_line_growth", True),
+        )
+        for rm in config.get("reverse_mortgages", [])
+    ]
+
+    ltc_config = None
+    raw_ltc = config.get("ltc_config")
+    if raw_ltc:
+        ltc_config = LTCConfig(
+            base_probability=raw_ltc.get("base_probability", 0.02),
+            min_duration=raw_ltc.get("min_duration", 1),
+            max_duration=raw_ltc.get("max_duration", 5),
+            mean_duration=raw_ltc.get("mean_duration", 2.5),
+            annual_cost=raw_ltc.get("annual_cost", 100_000),
+            start_age=raw_ltc.get("start_age", 75),
+            end_age=raw_ltc.get("end_age", 100),
+            ltc_inflation=raw_ltc.get("ltc_inflation", 0.05),
+            copay_pct=raw_ltc.get("copay_pct", 1.0),
+            asset_shield=raw_ltc.get("asset_shield", 0.0),
+        )
 
     glidepath = None
     gp_config = config.get("glidepath")
@@ -473,6 +552,14 @@ def load_scenario_from_dict(config: Dict[str, Any]) -> Tuple[Scenario, Dict[str,
         withdrawal_access_policy=config.get("withdrawal_access_policy", "penalty_free"),
         policy=config.get("policy"),
         contribution_policy=config.get("contribution_policy", {}),
+        withdrawal_order_mode=config.get("withdrawal_order_mode", "traditional"),
+        withdrawal_order=list(config.get("withdrawal_order") or []),
+        debts=debts,
+        reverse_mortgages=reverse_mortgages,
+        ltc_config=ltc_config,
+        ltc_funding_mode=config.get("ltc_funding_mode", "self_fund"),
+        ltc_insurance_annual_premium=config.get("ltc_insurance_annual_premium", 0.0),
+        medicare_config=config.get("medicare_config"),
     )
 
     stress_level = max(0.0, min(1.0, config.get("stress_level", 0.0)))

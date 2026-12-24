@@ -58,6 +58,16 @@ const KNOWN_TOP_LEVEL = new Set([
   "state",
   "family_size",
   "savings_order",
+  "surplus_account_id",
+  "withdrawal_order_mode",
+  "withdrawal_order",
+  "debts",
+  "reverse_mortgages",
+  "ltc_config",
+  "ltc_funding_mode",
+  "ltc_insurance_annual_premium",
+  "medicare_config",
+  "contribution_policy",
   "monetary_convention",
   "stress_level",
   "survivor_expense_ratio",
@@ -137,8 +147,14 @@ export function summarizePlan(config: unknown): PlanReviewSummary {
   });
 
   const mortgages = records(root.mortgages);
-  const totalDebt = mortgages.reduce((sum, mortgage) => sum + debtBalance(mortgage), 0);
+  const debts = records(root.debts);
+  const reverseMortgages = records(root.reverse_mortgages);
+  const totalDebt =
+    mortgages.reduce((sum, mortgage) => sum + debtBalance(mortgage), 0) +
+    debts.reduce((sum, debt) => sum + debtBalance(debt), 0);
   const eventKeys = [
+    "debts",
+    "reverse_mortgages",
     "dependents",
     "windfalls",
     "housing_events",

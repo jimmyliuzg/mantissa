@@ -32,8 +32,16 @@ export function nextItemId(list: ConfigObject[], prefix: string): string {
 }
 
 export function accountTax(type: string): string {
-  if (["401k", "trad_401k", "trad_ira", "traditional_ira"].includes(type)) return "pre_tax";
-  if (["roth_ira", "roth_401k"].includes(type)) return "roth";
+  if (
+    ["401k", "trad_401k", "trad_ira", "traditional_ira", "403b", "457b", "inherited_ira"].includes(
+      type,
+    )
+  ) {
+    return "pre_tax";
+  }
+  if (["roth_ira", "roth_401k", "roth_403b", "roth_457b", "inherited_roth_ira"].includes(type)) {
+    return "roth";
+  }
   if (["hsa", "529"].includes(type)) return "tax_exempt";
   return "taxable";
 }
@@ -61,7 +69,8 @@ export function removeAccount(config: unknown, id: string): unknown {
   if (
     Object.entries(root).some(
       ([key, value]) =>
-        !["accounts", "savings_order", "surplus_account_id"].includes(key) && references(value),
+        !["accounts", "savings_order", "surplus_account_id", "withdrawal_order"].includes(key) &&
+        references(value),
     )
   ) {
     throw new Error(
@@ -77,6 +86,15 @@ export function removeAccount(config: unknown, id: string): unknown {
       (value) => value !== id,
     ),
   );
+  if (Array.isArray(getPath(config, "withdrawal_order"))) {
+    next = setPath(
+      next,
+      "withdrawal_order",
+      ((getPath(config, "withdrawal_order") as string[] | undefined) ?? []).filter(
+        (value) => value !== id,
+      ),
+    );
+  }
   if (getPath(config, "surplus_account_id") === id)
     next = removeConfigPath(next, "surplus_account_id");
   return next;
@@ -174,4 +192,32 @@ export function effectiveSavingsOrder(config: unknown): string[] {
     .filter((account) => account.priority > 0)
     .sort((a, b) => a.priority - b.priority || a.index - b.index)
     .map((account) => account.id);
+}
+
+/**
+ * Returns the ordered list of liquid/withdrawable account IDs for custom withdrawal ordering.
+ * Preserves explicit `withdrawal_order` entries first, then appends remaining liquid accounts
+ * in traditional tax order (taxable -> pre_tax -> tax_exempt -> roth).
+ */
+export function effectiveWithdrawalOrder(config: unknown): string[] {
+  const accounts = items(config, "accounts").filter(
+    (a) => !["real_estate", "vehicle"].includes(String(a.type ?? "")),
+  );
+  const byId = new Map(accounts.map((a) => [String(a.id), a]));
+  const explicit = Array.isArray(getPath(config, "withdrawal_order"))
+    ? (getPath(config, "withdrawal_order") as unknown[]).map(String).filter((id) => byId.has(id))
+    : [];
+  const seen = new Set(explicit);
+  const taxRank = (account: ConfigObject): number => {
+    const tax = String(account.tax_treatment ?? accountTax(String(account.type ?? "other")));
+    if (tax === "taxable") return 0;
+    if (tax === "pre_tax") return 1;
+    if (tax === "tax_exempt") return 2;
+    return 3;
+  };
+  const remaining = accounts
+    .filter((a) => !seen.has(String(a.id)))
+    .sort((a, b) => taxRank(a) - taxRank(b))
+    .map((a) => String(a.id));
+  return [...explicit, ...remaining];
 }

@@ -3,14 +3,29 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { CashFlowChart } from "../components/cash-flow-chart";
 import { CashFlowSankey } from "../components/cash-flow-sankey";
 import { ConfirmButton } from "../components/confirm-button";
+import { DebtPayoffExplorer } from "../components/debt-payoff-explorer";
+import {
+  IncomeExpensesInsight,
+  IrmaaInsight,
+  LifetimeIncomeInsight,
+  NetWorthInsight,
+  RmdInsight,
+  SavingsInsight,
+  SurplusGapInsight,
+  WithdrawalsGuardrailsInsight,
+} from "../components/insights";
+import { InvestmentsFuture } from "../components/investments/investments-future";
+import { InvestmentsToday } from "../components/investments/investments-today";
 import { KpiRow } from "../components/kpi-row";
 import { LiveKpiStrip } from "../components/live-kpi-strip";
+import { type MarketRiskCache, MarketRiskExplorer } from "../components/market-risk-explorer";
 import { ModelWarnings } from "../components/model-warnings";
 import { MonteCarloFan } from "../components/monte-carlo-fan";
 import { OutcomeSummary, SpendingDetail } from "../components/outcome-summary";
 import {
   PlanAccountsEditor,
   PlanAssumptionsEditor,
+  PlanEstateEditor,
   PlanExpensesEditor,
   PlanHousingEditor,
   PlanIncomeEditor,
@@ -51,7 +66,7 @@ import {
   saveDraft,
   setRememberPlan,
 } from "../lib/drafts";
-import { cashFlowCsv, downloadFile, markdownReport } from "../lib/export";
+import { cashFlowCsv, downloadFile, extendedCashFlowCsv, markdownReport } from "../lib/export";
 import { fmtMoney } from "../lib/format";
 import { focusConfigField, items } from "../lib/guided-editor";
 import {
@@ -311,6 +326,7 @@ export function ViewerBody({ initial }: { initial: InitialState }) {
   const whatIfCacheRef = useRef<WhatIfCache | null>(null);
   const rothCacheRef = useRef<RothExplorerCache | null>(null);
   const ssCacheRef = useRef<SocialSecurityExplorerCache | null>(null);
+  const marketRiskCacheRef = useRef<MarketRiskCache | null>(null);
 
   const exportMenuRef = useRef<HTMLDetailsElement>(null);
 
@@ -514,7 +530,11 @@ export function ViewerBody({ initial }: { initial: InitialState }) {
     accounts: items(config, "accounts").length,
     income: items(config, "income_streams").length + items(config, "windfalls").length,
     expenses: items(config, "expenses").length,
-    housingAndDebts: items(config, "housing_events").length + items(config, "mortgages").length,
+    housingAndDebts:
+      items(config, "housing_events").length +
+      items(config, "mortgages").length +
+      items(config, "debts").length +
+      items(config, "reverse_mortgages").length,
     conversionsAndRollovers:
       items(config, "roth_conversions").length + items(config, "rollover_events").length,
     scenarios: workspace.scenarios.length,
@@ -735,6 +755,35 @@ export function ViewerBody({ initial }: { initial: InitialState }) {
                   }}
                 >
                   Download cash-flow (.csv)
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="export-menu__item"
+                  disabled={!current || !result}
+                  onClick={() => {
+                    if (result) {
+                      downloadFile(
+                        extendedCashFlowCsv(result),
+                        "cash-flow-detailed.csv",
+                        "text/csv",
+                      );
+                    }
+                    closeExportMenu();
+                  }}
+                >
+                  Download detailed ledger (.csv)
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="export-menu__item"
+                  onClick={() => {
+                    closeExportMenu();
+                    window.location.hash = "#/full-plan";
+                  }}
+                >
+                  View Full Plan Report
                 </button>
                 <button
                   type="button"
@@ -975,7 +1024,27 @@ export function ViewerBody({ initial }: { initial: InitialState }) {
           {activeView === "plan-moneyflows" && (
             <PlanMoneyFlowsEditor store={store} onOpenExplorers={() => selectView("explorers")} />
           )}
+          {activeView === "plan-estate" && <PlanEstateEditor store={store} result={result} />}
           {activeView === "plan-assumptions" && <PlanAssumptionsEditor store={store} />}
+
+          {/* Investments Today / Future & Debt Payoff Explorer */}
+          {activeView === "investments-today" && <InvestmentsToday store={store} result={result} />}
+          {activeView === "investments-future" && (
+            <InvestmentsFuture
+              store={store}
+              method={method}
+              seed={seed}
+              onSaveAsScenario={handleSaveExplorerAsScenario}
+              canSaveScenario={workspace.scenarios.length < MAX_SCENARIOS}
+            />
+          )}
+          {activeView === "explorer-debt-payoff" && (
+            <DebtPayoffExplorer
+              store={store}
+              onSaveAsScenario={handleSaveExplorerAsScenario}
+              canSaveScenario={workspace.scenarios.length < MAX_SCENARIOS}
+            />
+          )}
 
           {/* 5-Scenario Manager */}
           {activeView === "scenarios" && (
@@ -1028,6 +1097,9 @@ export function ViewerBody({ initial }: { initial: InitialState }) {
           {/* Analytical / Explorer Views */}
           {!isPlanEditorView(activeView) &&
             activeView !== "scenarios" &&
+            activeView !== "investments-today" &&
+            activeView !== "investments-future" &&
+            activeView !== "explorer-debt-payoff" &&
             (result ? (
               <Ready
                 result={result}
@@ -1046,6 +1118,7 @@ export function ViewerBody({ initial }: { initial: InitialState }) {
                 whatIfCache={whatIfCacheRef}
                 rothCache={rothCacheRef}
                 ssCache={ssCacheRef}
+                marketRiskCache={marketRiskCacheRef}
                 onSaveAsScenario={handleSaveExplorerAsScenario}
                 canSaveScenario={workspace.scenarios.length < MAX_SCENARIOS}
               />
@@ -1134,6 +1207,7 @@ function Ready({
   whatIfCache,
   rothCache,
   ssCache,
+  marketRiskCache,
   onSaveAsScenario,
   canSaveScenario,
 }: {
@@ -1153,6 +1227,7 @@ function Ready({
   whatIfCache: { current: WhatIfCache | null };
   rothCache: { current: RothExplorerCache | null };
   ssCache: { current: SocialSecurityExplorerCache | null };
+  marketRiskCache: { current: MarketRiskCache | null };
   onSaveAsScenario: (config: unknown, suggestedName: string) => void;
   canSaveScenario: boolean;
 }) {
@@ -1165,6 +1240,73 @@ function Ready({
       ? `${result.outcomes.base_year} purchasing power`
       : "nominal dollars for each year"
     : "the saved plan’s monetary convention";
+
+  if (activeView === "insight-lifetime-income") {
+    return (
+      <LifetimeIncomeInsight rows={result.cashFlow} retirementYear={retirementYear} units={units} />
+    );
+  }
+
+  if (activeView === "insight-net-worth") {
+    return (
+      <NetWorthInsight
+        rows={result.cashFlow}
+        config={config}
+        retirementYear={retirementYear}
+        units={units}
+      />
+    );
+  }
+
+  if (activeView === "insight-income-expenses") {
+    return (
+      <IncomeExpensesInsight rows={result.cashFlow} retirementYear={retirementYear} units={units} />
+    );
+  }
+
+  if (activeView === "insight-savings") {
+    return <SavingsInsight rows={result.cashFlow} retirementYear={retirementYear} units={units} />;
+  }
+
+  if (activeView === "insight-surplus-gap") {
+    return (
+      <SurplusGapInsight rows={result.cashFlow} retirementYear={retirementYear} units={units} />
+    );
+  }
+
+  if (activeView === "insight-irmaa") {
+    return <IrmaaInsight rows={result.cashFlow} units={units} />;
+  }
+
+  if (activeView === "insight-rmds") {
+    return <RmdInsight rows={result.cashFlow} config={config} units={units} />;
+  }
+
+  if (activeView === "insight-guardrails") {
+    return (
+      <WithdrawalsGuardrailsInsight
+        rows={result.cashFlow}
+        config={config}
+        store={store}
+        method={method}
+        seed={seed}
+        units={units}
+      />
+    );
+  }
+
+  if (activeView === "explorer-market-risk") {
+    return (
+      <MarketRiskExplorer
+        store={store}
+        method={method}
+        seed={seed}
+        cache={marketRiskCache}
+        onSaveAsScenario={onSaveAsScenario}
+        canSaveScenario={canSaveScenario}
+      />
+    );
+  }
 
   if (activeView === "cashflow") {
     return (

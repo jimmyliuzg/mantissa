@@ -388,6 +388,8 @@ export function syncBaseFactsFromBaseline(
   let nextConfig = deepClone(target.config) as Record<string, unknown>;
   const baseAccounts = getPath(baseline.config, "accounts");
   const baseMortgages = getPath(baseline.config, "mortgages");
+  const baseDebts = getPath(baseline.config, "debts");
+  const baseReverseMortgages = getPath(baseline.config, "reverse_mortgages");
   const baseDate = getPath(baseline.config, "balance_date");
 
   if (Array.isArray(baseAccounts)) {
@@ -398,6 +400,11 @@ export function syncBaseFactsFromBaseline(
     // Reconcile account-referencing fields so no dangling IDs can fail validation.
     if (Array.isArray(nextConfig.savings_order)) {
       nextConfig.savings_order = (nextConfig.savings_order as string[]).filter((id) =>
+        validIds.has(id),
+      );
+    }
+    if (Array.isArray(nextConfig.withdrawal_order)) {
+      nextConfig.withdrawal_order = (nextConfig.withdrawal_order as string[]).filter((id) =>
         validIds.has(id),
       );
     }
@@ -499,6 +506,28 @@ export function syncBaseFactsFromBaseline(
       string,
       unknown
     >;
+  }
+  if (Array.isArray(baseDebts)) {
+    nextConfig = setPath(nextConfig, "debts", deepClone(baseDebts)) as Record<string, unknown>;
+  }
+  if (Array.isArray(baseReverseMortgages)) {
+    nextConfig = setPath(
+      nextConfig,
+      "reverse_mortgages",
+      deepClone(baseReverseMortgages),
+    ) as Record<string, unknown>;
+  }
+  if (Array.isArray(baseAccounts) && Array.isArray(nextConfig.reverse_mortgages)) {
+    const validIds = new Set(
+      (nextConfig.accounts as Array<Record<string, unknown>>).map((a) => String(a.id)),
+    );
+    nextConfig.reverse_mortgages = (
+      nextConfig.reverse_mortgages as Array<Record<string, unknown>>
+    ).map((rm) =>
+      typeof rm.property_id === "string" && rm.property_id && !validIds.has(rm.property_id)
+        ? { ...rm, property_id: "" }
+        : rm,
+    );
   }
   if (baseDate !== undefined) {
     nextConfig = setPath(nextConfig, "balance_date", baseDate) as Record<string, unknown>;

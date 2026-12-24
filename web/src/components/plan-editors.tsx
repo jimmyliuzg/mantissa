@@ -17,8 +17,17 @@ import {
 import { US_STATES, stateTaxNotice } from "../lib/state-tax";
 import type { PlanStore } from "../state/plan-store";
 import { ConfirmButton } from "./confirm-button";
+import { DebtsAndHecmEditor } from "./editors/debts-hecm-editor";
+import { HealthcareLtcEditor } from "./editors/healthcare-ltc-editor";
+import {
+  DetailedBudgeterAndPeriodicPanel,
+  StreamTypeFields,
+} from "./editors/pensions-periodic-editor";
+import { WithdrawalOrderEditor } from "./editors/withdrawal-order-editor";
 import { Field } from "./plan-field";
 import { RuleControls } from "./rule-controls";
+
+export { PlanEstateEditor } from "./editors/estate-checklist";
 
 function FrequencyAmountField({
   store,
@@ -85,13 +94,21 @@ function FrequencyAmountField({
 const ACCOUNT_TYPES = [
   "checking",
   "savings",
+  "money_market",
   "brokerage",
   "401k",
+  "403b",
+  "457b",
   "roth_401k",
+  "roth_403b",
+  "roth_457b",
   "trad_ira",
   "roth_ira",
+  "inherited_ira",
+  "inherited_roth_ira",
   "hsa",
   "529",
+  "business",
   "real_estate",
   "vehicle",
   "other",
@@ -100,18 +117,36 @@ const ACCOUNT_TYPES = [
 const ACCOUNT_TYPE_LABELS: Record<string, string> = {
   checking: "Checking",
   savings: "Savings",
+  money_market: "Money Market",
   brokerage: "Taxable Brokerage",
   "401k": "401(k)",
   trad_401k: "Traditional 401(k)",
+  "403b": "403(b)",
+  "457b": "457(b)",
   roth_401k: "Roth 401(k)",
+  roth_403b: "Roth 403(b)",
+  roth_457b: "Roth 457(b)",
   trad_ira: "Traditional IRA",
   roth_ira: "Roth IRA",
+  inherited_ira: "Inherited IRA (10-yr)",
+  inherited_roth_ira: "Inherited Roth IRA (10-yr)",
   hsa: "HSA",
   "529": "529 Plan",
+  business: "Business / Private Equity",
   real_estate: "Real Estate",
   vehicle: "Vehicle",
   other: "Other",
 };
+
+const WORKPLACE_TYPES = new Set([
+  "401k",
+  "trad_401k",
+  "roth_401k",
+  "403b",
+  "457b",
+  "roth_403b",
+  "roth_457b",
+]);
 
 const TAX_BADGE_LABELS: Record<string, { label: string; cls: string }> = {
   taxable: { label: "Taxable", cls: "pill--taxable" },
@@ -442,7 +477,6 @@ export function PlanSummaryEditor({ store }: { store: PlanStore }) {
                     kind: "number",
                     min: 62,
                     max: 70,
-                    step: 1,
                     fallback: 67,
                   }}
                 />
@@ -639,8 +673,9 @@ export function PlanAccountsEditor({ store }: { store: PlanStore }) {
             const id = String(account.id);
             const type = String(account.type ?? "other");
             const tax = String(account.tax_treatment ?? accountTax(type));
-            const cash = ["checking", "savings"].includes(type);
-            const isWorkplace = ["401k", "trad_401k", "roth_401k"].includes(type);
+            const cash = ["checking", "savings", "money_market"].includes(type);
+            const isWorkplace = WORKPLACE_TYPES.has(type);
+            const isInherited = ["inherited_ira", "inherited_roth_ira"].includes(type);
             const taxBadge = TAX_BADGE_LABELS[tax] ?? { label: tax, cls: "" };
             const ownerLabel = ownerMap.get(String(account.owner ?? "primary")) ?? "You";
             return (
@@ -685,11 +720,23 @@ export function PlanAccountsEditor({ store }: { store: PlanStore }) {
                           next = setPath(next, `${prefix}.tax_treatment`, newTax);
                           if (account.owner === "joint" && newTax !== "taxable")
                             next = setPath(next, `${prefix}.owner`, "primary");
-                          if (["checking", "savings"].includes(selected))
+                          if (["checking", "savings", "money_market"].includes(selected))
                             next = setPath(next, `${prefix}.asset_class`, "cash");
                           else if (cash && account.asset_class === "cash")
                             next = setPath(next, `${prefix}.asset_class`, null);
-                          if (!["401k", "trad_401k", "roth_401k"].includes(selected)) {
+                          if (selected === "business" && account.liquid === undefined)
+                            next = setPath(next, `${prefix}.liquid`, false);
+                          if (
+                            ["inherited_ira", "inherited_roth_ira"].includes(selected) &&
+                            account.inherited_start_year == null
+                          ) {
+                            next = setPath(
+                              next,
+                              `${prefix}.inherited_start_year`,
+                              openingYearOf(config),
+                            );
+                          }
+                          if (!WORKPLACE_TYPES.has(selected)) {
                             next = setPath(next, `${prefix}.employer_match`, 0);
                             next = setPath(next, `${prefix}.employer_match_limit`, 0);
                           }
@@ -758,6 +805,21 @@ export function PlanAccountsEditor({ store }: { store: PlanStore }) {
                           label: "Taxable cost basis ($)",
                           kind: "number",
                           min: 0,
+                          optional: true,
+                        }}
+                      />
+                    )}
+                    {isInherited && (
+                      <Field
+                        store={store}
+                        field={{
+                          path: `${prefix}.inherited_start_year`,
+                          label: "Year inherited (10-year rule)",
+                          kind: "number",
+                          min: 1900,
+                          max: 2200,
+                          step: 1,
+                          fallback: openingYearOf(config),
                           optional: true,
                         }}
                       />
@@ -847,6 +909,24 @@ export function PlanAccountsEditor({ store }: { store: PlanStore }) {
                       <Field
                         store={store}
                         field={{
+                          path: `${prefix}.exclude_from_withdrawals`,
+                          label: "Exclude from voluntary withdrawals (RMDs still apply)",
+                          kind: "checkbox",
+                          fallback: false,
+                        }}
+                      />
+                      <Field
+                        store={store}
+                        field={{
+                          path: `${prefix}.early_withdrawal_exempt`,
+                          label: "Early withdrawal exempt (Rule of 55 / 72(t))",
+                          kind: "checkbox",
+                          fallback: false,
+                        }}
+                      />
+                      <Field
+                        store={store}
+                        field={{
                           path: `${prefix}.growth_rate`,
                           label: "Real return override (%)",
                           kind: "percent",
@@ -916,6 +996,21 @@ export function PlanAccountsEditor({ store }: { store: PlanStore }) {
                               optional: true,
                             }}
                           />
+                          {!["real_estate", "vehicle", "business"].includes(type) && !cash && (
+                            <Field
+                              store={store}
+                              field={{
+                                path: `${prefix}.turnover_pct`,
+                                label: "Annual portfolio turnover (%)",
+                                kind: "percent",
+                                min: 0,
+                                max: 100,
+                                fallback: 0,
+                                optional: true,
+                                hint: "Fraction of unrealized gains realized annually as capital gains.",
+                              }}
+                            />
+                          )}
                           <Field
                             store={store}
                             field={{
@@ -1193,7 +1288,19 @@ export function PlanIncomeEditor({ store }: { store: PlanStore }) {
                     <strong class="editor-item__name">
                       {String(item.name ?? `Income ${index + 1}`)}
                     </strong>
-                    {item.is_w2 !== false && <span class="pill">W-2</span>}
+                    <span class="pill">
+                      {item.stream_type === "pension"
+                        ? "Pension"
+                        : item.stream_type === "annuity"
+                          ? "Annuity"
+                          : item.stream_type === "rental"
+                            ? "Rental"
+                            : item.stream_type === "passive" || item.is_passive === true
+                              ? "Passive"
+                              : item.is_w2 !== false
+                                ? "W-2"
+                                : "Other"}
+                    </span>
                     <span class="muted small">
                       {ownerLabel}
                       {yearsText ? ` · ${yearsText}` : ""}
@@ -1255,6 +1362,12 @@ export function PlanIncomeEditor({ store }: { store: PlanStore }) {
                         fallback: true,
                       }}
                     />
+                    <StreamTypeFields
+                      store={store}
+                      index={index}
+                      item={item}
+                      hasSpouse={hasSpouse}
+                    />
                   </div>
                   <div class="editor-item__footer">
                     <button
@@ -1299,7 +1412,6 @@ export function PlanIncomeEditor({ store }: { store: PlanStore }) {
               kind: "number",
               min: 62,
               max: 70,
-              step: 1,
               fallback: 67,
             }}
           />
@@ -1323,7 +1435,6 @@ export function PlanIncomeEditor({ store }: { store: PlanStore }) {
                   kind: "number",
                   min: 62,
                   max: 70,
-                  step: 1,
                   fallback: 67,
                 }}
               />
@@ -1881,6 +1992,10 @@ export function PlanExpensesEditor({ store }: { store: PlanStore }) {
           })}
         </div>
       </section>
+
+      <DetailedBudgeterAndPeriodicPanel store={store} />
+
+      <HealthcareLtcEditor store={store} />
     </div>
   );
 }
@@ -2303,6 +2418,8 @@ export function PlanHousingEditor({ store }: { store: PlanStore }) {
           </div>
         )}
       </section>
+
+      <DebtsAndHecmEditor store={store} />
     </div>
   );
 }
@@ -2430,6 +2547,8 @@ export function PlanMoneyFlowsEditor({
         </div>
       </section>
 
+      <WithdrawalOrderEditor store={store} />
+
       <section class="panel">
         <div class="section-header-row">
           <div>
@@ -2533,6 +2652,19 @@ export function PlanMoneyFlowsEditor({
                   <Field
                     store={store}
                     field={{ path: `${prefix}.end_date`, label: "End date", kind: "date" }}
+                  />
+                  <Field
+                    store={store}
+                    field={{
+                      path: `${prefix}.withholding_rate`,
+                      label: "Tax withheld from conversion (%)",
+                      kind: "percent",
+                      min: 0,
+                      max: 50,
+                      fallback: 0,
+                      optional: true,
+                      hint: "0% pays taxes from taxable cash flow; >0% withholds from the conversion.",
+                    }}
                   />
                   <button
                     type="button"

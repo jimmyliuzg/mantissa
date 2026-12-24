@@ -1648,3 +1648,11 @@ a:focus-visible,
     font-size: 16px;
   }
 }
+
+@media print {
+  .no-print,
+  .topbar,
+  footer {
+    display: none !important;
+  }
+}

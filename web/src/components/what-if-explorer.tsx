@@ -1,5 +1,6 @@
-import { type McMethod, type RunResult, engine } from "@engine";
+import { type McMethod, type RunResult, type SolveGoalLever, engine } from "@engine";
 import { useState } from "preact/hooks";
+import { EngineRpcUnavailableError, hasRpcSupport, solveGoal } from "../engine/explorer-client";
 import { getPath, setPath } from "../lib/config-edit";
 import { fmtMoney, fmtPct } from "../lib/format";
 import type { PlanStore } from "../state/plan-store";
@@ -16,6 +17,12 @@ interface SweepRow {
 interface SolverOutcome {
   headline: string;
   detail: string;
+  candidateConfig: unknown;
+  result?: RunResult | null;
+}
+
+interface QuickShockResult {
+  label: string;
   candidateConfig: unknown;
   result: RunResult;
 }
@@ -146,11 +153,19 @@ const SWEEP_SPECS: Record<
   },
 };
 
+function mergeConfigPatch(baseConfig: unknown, patch: Record<string, unknown>): unknown {
+  const cloned = clone(baseConfig) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(patch)) {
+    cloned[k] = v;
+  }
+  return cloned;
+}
+
 export interface WhatIfCache {
   dimension: SweepDimension;
   sweepSims: number;
   sweepRows: SweepRow[];
-  solverGoal: "spending" | "retirement";
+  solverGoal: SolveGoalLever;
   targetRate: number;
   solverOutcome: SolverOutcome | null;
 }
@@ -178,7 +193,11 @@ export function WhatIfExplorer({
   const [sweepRows, setSweepRows] = useState<SweepRow[]>(cache?.current?.sweepRows ?? []);
   const [sweepError, setSweepError] = useState("");
 
-  const [solverGoal, setSolverGoal] = useState<"spending" | "retirement">(
+  const [runningShock, setRunningShock] = useState(false);
+  const [quickShock, setQuickShock] = useState<QuickShockResult | null>(null);
+  const [shockError, setShockError] = useState("");
+
+  const [solverGoal, setSolverGoal] = useState<SolveGoalLever>(
     cache?.current?.solverGoal ?? "spending",
   );
   const [targetRate, setTargetRate] = useState(cache?.current?.targetRate ?? 90);
@@ -199,6 +218,98 @@ export function WhatIfExplorer({
       solverOutcome,
       ...next,
     };
+  }
+
+  async function runQuickShock(
+    kind: "longer_life" | "plus_return" | "minus_return" | "surprise_expense" | "plus_savings",
+  ) {
+    setRunningShock(true);
+    setShockError("");
+    setQuickShock(null);
+    try {
+      if (!engine.isReady()) await engine.bootstrap();
+      const baseConfig = store.config.value;
+      const activeScenario = store.scenario?.value ?? "mean";
+      const activeStochastic = Boolean(store.stochastic?.value);
+      let candidate = clone(baseConfig) as Record<string, unknown>;
+      let label = "";
+
+      if (kind === "longer_life") {
+        const curAge = Number(getPath(candidate, "primary.longevity_age") ?? 92);
+        candidate = setPath(
+          candidate,
+          "primary.longevity_age",
+          Math.min(105, curAge + 5),
+        ) as Record<string, unknown>;
+        if (getPath(candidate, "spouse")) {
+          const spAge = Number(getPath(candidate, "spouse.longevity_age") ?? 92);
+          candidate = setPath(
+            candidate,
+            "spouse.longevity_age",
+            Math.min(105, spAge + 5),
+          ) as Record<string, unknown>;
+        }
+        label = "Live 5 yrs longer";
+      } else if (kind === "plus_return") {
+        candidate = buildVariantConfig(candidate, "equity_return", 0.01, activeScenario) as Record<
+          string,
+          unknown
+        >;
+        label = "+1.0% equity return";
+      } else if (kind === "minus_return") {
+        candidate = buildVariantConfig(candidate, "equity_return", -0.01, activeScenario) as Record<
+          string,
+          unknown
+        >;
+        label = "−1.0% equity return";
+      } else if (kind === "surprise_expense") {
+        const startYear = Number(getPath(candidate, "start_year") ?? new Date().getFullYear());
+        const existing = Array.isArray(candidate.expenses) ? candidate.expenses : [];
+        candidate = setPath(candidate, "expenses", [
+          ...existing,
+          {
+            id: `shock_50k_${Date.now()}`,
+            name: "Surprise $50k expense",
+            monthly_amount: 0,
+            one_time_amount: 50_000,
+            start_date: `${startYear + 1}-01-01`,
+            end_date: `${startYear + 1}-12-31`,
+            is_discretionary: false,
+          },
+        ]) as Record<string, unknown>;
+        label = "$50k surprise expense";
+      } else {
+        const existing = Array.isArray(candidate.accounts) ? candidate.accounts : [];
+        if (existing.length > 0) {
+          candidate = setPath(
+            candidate,
+            "accounts",
+            existing.map((a, idx) => {
+              if (idx !== 0 || !a || typeof a !== "object") return a;
+              const rec = a as Record<string, unknown>;
+              return {
+                ...rec,
+                annual_contribution: Number(rec.annual_contribution ?? 0) + 5_000,
+              };
+            }),
+          ) as Record<string, unknown>;
+        }
+        label = "+$5k/yr savings boost";
+      }
+
+      const res = await engine.run(candidate, {
+        simulations: sweepSims,
+        method,
+        seed,
+        ...(activeScenario !== "mean" ? { scenario: activeScenario } : {}),
+        ...(activeStochastic ? { stochastic: true } : {}),
+      });
+      setQuickShock({ label, candidateConfig: candidate, result: res });
+    } catch (e) {
+      setShockError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRunningShock(false);
+    }
   }
 
   async function runSweep() {
@@ -261,9 +372,48 @@ export function WhatIfExplorer({
     setSolverError("");
     setSolverOutcome(null);
     try {
-      if (!engine.isReady()) await engine.bootstrap();
       const baseConfig = store.config.value;
       const target = Math.max(0.5, Math.min(1, targetRate / 100));
+
+      if (hasRpcSupport()) {
+        try {
+          const rpcRes = await solveGoal(baseConfig, {
+            lever: solverGoal,
+            target_success: target,
+            simulations: sweepSims,
+            method,
+            seed,
+          });
+          const candidateConfig = mergeConfigPatch(baseConfig, rpcRes.candidate_config_patch ?? {});
+          const medianNw = Number(
+            rpcRes.candidate_summary?.median_final_nw ??
+              rpcRes.candidate_summary?.medianFinalNetWorth ??
+              0,
+          );
+          const out: SolverOutcome = {
+            headline: rpcRes.message,
+            detail: `Baseline ${fmtPct(rpcRes.baseline_success_rate)} → Solved ${fmtPct(rpcRes.actual_success_rate)} (${rpcRes.iterations} iterations${medianNw > 0 ? `, median final NW ${fmtMoney(medianNw)}` : ""}).`,
+            candidateConfig,
+            result: null,
+          };
+          if (!rpcRes.converged && rpcRes.lever === "savings") {
+            setSolverError(rpcRes.message);
+          } else {
+            setSolverOutcome(out);
+            syncCache({ solverOutcome: out });
+          }
+          return;
+        } catch (err) {
+          if (!(err instanceof EngineRpcUnavailableError)) throw err;
+        }
+      }
+
+      if (solverGoal === "savings") {
+        setSolverError("Savings rate solver requires the full Python engine worker.");
+        return;
+      }
+
+      if (!engine.isReady()) await engine.bootstrap();
       const activeScenario = store.scenario?.value ?? "mean";
       const activeStochastic = Boolean(store.stochastic?.value);
       const evaluate = async (cfg: unknown) => {
@@ -320,7 +470,6 @@ export function WhatIfExplorer({
           syncCache({ solverOutcome: out });
         }
       } else {
-        // Earliest retirement shift between -10 and +10 years
         let lo = -10;
         let hi = 10;
         let bestShift: number | null = null;
@@ -371,6 +520,92 @@ export function WhatIfExplorer({
 
   return (
     <>
+      <section class="panel" aria-label="Quick shock presets">
+        <h2>Instant 1-click plan shocks</h2>
+        <p class="muted small">
+          Test common longevity, return, surprise-expense, or savings shifts in a single click.
+        </p>
+        <div class="plan-toolbar__group">
+          <button
+            type="button"
+            class="btn btn--sm"
+            disabled={runningShock || runningSweep || runningSolver}
+            onClick={() => void runQuickShock("longer_life")}
+          >
+            Live 5 yrs longer
+          </button>
+          <button
+            type="button"
+            class="btn btn--sm"
+            disabled={runningShock || runningSweep || runningSolver}
+            onClick={() => void runQuickShock("plus_return")}
+          >
+            +1% equity return
+          </button>
+          <button
+            type="button"
+            class="btn btn--sm"
+            disabled={runningShock || runningSweep || runningSolver}
+            onClick={() => void runQuickShock("minus_return")}
+          >
+            −1% equity return
+          </button>
+          <button
+            type="button"
+            class="btn btn--sm"
+            disabled={runningShock || runningSweep || runningSolver}
+            onClick={() => void runQuickShock("surprise_expense")}
+          >
+            $50k surprise expense
+          </button>
+          <button
+            type="button"
+            class="btn btn--sm"
+            disabled={runningShock || runningSweep || runningSolver}
+            onClick={() => void runQuickShock("plus_savings")}
+          >
+            +$5k/yr savings
+          </button>
+        </div>
+        {shockError && (
+          <p class="error small" role="alert">
+            {shockError}
+          </p>
+        )}
+        {quickShock && (
+          <div class="solver-result" style={{ marginTop: "10px" }}>
+            <strong>{quickShock.label}</strong>
+            <p class="small" style={{ margin: "4px 0 8px" }}>
+              Adjusted funded:{" "}
+              {fmtPct(
+                quickShock.result.outcomes?.adjusted_spending_met_rate ??
+                  quickShock.result.kpis.successRate,
+              )}{" "}
+              · Median final NW: {fmtMoney(quickShock.result.kpis.medianFinalNetWorth)}
+            </p>
+            <div class="plan-toolbar__group">
+              <button
+                type="button"
+                class="btn btn--sm btn--primary"
+                onClick={() => store.replaceConfig(quickShock.candidateConfig)}
+              >
+                Apply shock to plan
+              </button>
+              {onSaveAsScenario && (
+                <button
+                  type="button"
+                  class="btn btn--sm btn--ghost"
+                  disabled={!canSaveScenario}
+                  onClick={() => onSaveAsScenario(quickShock.candidateConfig, quickShock.label)}
+                >
+                  Save as scenario
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
+
       <section class="panel" aria-label="Sensitivity sweep">
         <h2>Sensitivity sweep</h2>
         <p class="muted small">
@@ -500,18 +735,19 @@ export function WhatIfExplorer({
       <section class="panel" aria-label="Goal solver">
         <h2>Goal solver</h2>
         <p class="muted small">
-          Search for the highest sustainable spending scale or earliest qualifying primary
-          retirement year that meets a target adjusted-budget funding rate.
+          Search for the highest sustainable spending scale, earliest qualifying primary retirement
+          year, or required pre-retirement savings rate that meets a target funding rate.
         </p>
         <div class="whatif-controls">
           <label>
             Solve for
             <select
               value={solverGoal}
-              onChange={(e) => setSolverGoal(e.currentTarget.value as "spending" | "retirement")}
+              onChange={(e) => setSolverGoal(e.currentTarget.value as SolveGoalLever)}
             >
               <option value="spending">Maximum sustainable spending scale</option>
               <option value="retirement">Earliest primary retirement year</option>
+              <option value="savings">Required pre-retirement savings rate</option>
             </select>
           </label>
           <label>

@@ -22,7 +22,14 @@ print(match.group(1))
 echo "==> building ${PKG_NAME}-${VERSION} wheel"
 OUT_DIR=$(mktemp -d /tmp/mantissa-wheel.XXXXXX)
 trap 'rm -rf "$OUT_DIR"' EXIT
-"$PYTHON_BIN" -m build --wheel --outdir "$OUT_DIR" 2>&1 | tail -n 5
+if "$PYTHON_BIN" -c "import build" >/dev/null 2>&1; then
+  "$PYTHON_BIN" -m build --wheel --outdir "$OUT_DIR" 2>&1 | tail -n 5
+elif command -v uv >/dev/null 2>&1; then
+  uv build --wheel --out-dir "$OUT_DIR" 2>&1 | tail -n 5
+else
+  echo "Neither '${PYTHON_BIN} -m build' nor 'uv' is available to build the wheel." >&2
+  exit 1
+fi
 
 mkdir -p web/public/vendor
 WHEEL_FILE=$(ls "$OUT_DIR/${PKG_NAME}-${VERSION}-"*.whl | head -n 1)

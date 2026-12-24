@@ -1,5 +1,5 @@
 import { type McAggregateSpec, type McChunkSpec, pyodideEngine, pyodidePool } from "./pyodide";
-import type { RunOptions } from "./types";
+import type { EngineRpcMethod, RunOptions } from "./types";
 
 // One worker owns one Python runtime. Requests are serialized defensively here,
 // as well as scheduled across the worker pool in worker-client.ts, so Python
@@ -13,12 +13,14 @@ scope.onmessage = ({
   data,
 }: MessageEvent<{
   id: number;
-  kind: "bootstrap" | "run" | "prepare" | "chunk" | "aggregate";
+  kind: "bootstrap" | "run" | "prepare" | "chunk" | "aggregate" | "rpc";
   config?: unknown;
   options?: RunOptions;
   progressive?: boolean;
   chunkSpec?: McChunkSpec;
   aggSpec?: McAggregateSpec;
+  method?: EngineRpcMethod;
+  params?: unknown;
 }>) => {
   queue = queue.then(async () => {
     try {
@@ -62,6 +64,13 @@ scope.onmessage = ({
       if (data.kind === "aggregate") {
         if (!data.aggSpec) throw new Error("Missing aggSpec");
         const result = await pyodidePool.aggregate(data.config, data.aggSpec);
+        scope.postMessage({ id: data.id, result });
+        return;
+      }
+      if (data.kind === "rpc") {
+        if (!data.method) throw new Error("Missing rpc method");
+        if (!pyodideEngine.callRpc) throw new Error("RPC not supported by pyodideEngine");
+        const result = await pyodideEngine.callRpc(data.method, data.config, data.params);
         scope.postMessage({ id: data.id, result });
         return;
       }

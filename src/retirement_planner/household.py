@@ -602,6 +602,30 @@ def calculate_healthcare_cost(
     return total
 
 
+DEFAULT_MEDICARE_PART_B_MONTHLY = 185.0    # 2025 standard (~$2,220/yr)
+DEFAULT_MEDICARE_PART_D_MONTHLY = 45.0     # ~$540/yr
+DEFAULT_MEDICARE_MEDIGAP_MONTHLY = 200.0   # ~$2,400/yr
+
+
+def estimate_medicare_annual_cost(
+    medicare_config: Optional[dict],
+    medicare_adult_count: int,
+    medical_inflation: float = 0.0336,
+    years_from_base: int = 0,
+) -> float:
+    """Estimate annual base Medicare cost (Part B + Part D + Medigap) in nominal dollars."""
+    if not medicare_config or medicare_adult_count <= 0:
+        return 0.0
+    if medicare_config.get("mode", "itemized") != "estimator":
+        return 0.0
+    part_b = float(medicare_config.get("part_b_monthly", DEFAULT_MEDICARE_PART_B_MONTHLY) or 0.0)
+    part_d = float(medicare_config.get("part_d_monthly", DEFAULT_MEDICARE_PART_D_MONTHLY) or 0.0)
+    medigap = float(medicare_config.get("medigap_monthly", DEFAULT_MEDICARE_MEDIGAP_MONTHLY) or 0.0)
+    per_adult_annual = max(0.0, part_b + part_d + medigap) * 12.0
+    med_factor = (1.0 + medical_inflation) ** max(0, years_from_base)
+    return per_adult_annual * medicare_adult_count * med_factor
+
+
 # ---------------------------------------------------------------------------
 # Spending phases (go-go / slow-go / no-go)
 # ---------------------------------------------------------------------------

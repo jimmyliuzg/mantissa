@@ -1,19 +1,22 @@
 import { useEffect, useState } from "preact/hooks";
 import { TopBar } from "./components/top-bar";
 import { rememberedPlan } from "./lib/drafts";
+import { FullPlanPage } from "./pages/full-plan";
 import { Landing } from "./pages/landing";
 import { Viewer } from "./pages/viewer";
 import { Wizard } from "./pages/wizard";
 
 /**
- * Tiny client-side router. Three hash-routed views so static hosts
+ * Tiny client-side router. Hash-routed views so static hosts
  * (e.g. GitHub Pages) work without SPA rewrite configuration:
- *   - landing:  / or #/
- *   - viewer:   /#/review
- *   - wizard:   /#/wizard
+ *   - landing:   / or #/
+ *   - viewer:    /#/review
+ *   - wizard:    /#/wizard
+ *   - full-plan: #/full-plan
  */
-function getRoute(): "landing" | "viewer" | "wizard" {
+function getRoute(): "landing" | "viewer" | "wizard" | "full-plan" {
   const hash = window.location.hash.replace(/^#\/?/, "");
+  if (hash.startsWith("full-plan")) return "full-plan";
   if (hash.startsWith("review")) return "viewer";
   if (hash.startsWith("wizard")) return "wizard";
   return "landing";
@@ -51,7 +54,7 @@ export function App() {
 
   return (
     <div class="app">
-      <TopBar route={route} hasDraft={hasDraft} />
+      <TopBar route={route === "full-plan" ? "viewer" : route} hasDraft={hasDraft} />
       <main id="main-content" tabIndex={-1}>
         {route === "landing" && (
           <Landing
@@ -61,6 +64,7 @@ export function App() {
         )}
         {route === "viewer" && <Viewer />}
         {route === "wizard" && <Wizard />}
+        {route === "full-plan" && <FullPlanPage />}
       </main>
       <footer>
         <span>Mantissa · Retirement Lab</span>

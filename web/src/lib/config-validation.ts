@@ -62,6 +62,8 @@ export function validateConfig(value: unknown): Record<string, unknown> {
     "income_streams",
     "expenses",
     "mortgages",
+    "debts",
+    "reverse_mortgages",
     "windfalls",
     "housing_events",
     "roth_conversions",
@@ -83,6 +85,75 @@ export function validateConfig(value: unknown): Record<string, unknown> {
     if (ids.has(account.id)) throw new Error(`accounts[${index}].id duplicates another account.`);
     ids.add(account.id);
     if (account.balance !== undefined) finiteNumber(account.balance, `accounts[${index}].balance`);
+  });
+  if (config.withdrawal_order_mode !== undefined) {
+    if (
+      typeof config.withdrawal_order_mode !== "string" ||
+      !["traditional", "custom", "proportional"].includes(config.withdrawal_order_mode)
+    ) {
+      throw new Error("withdrawal_order_mode must be 'traditional', 'custom', or 'proportional'.");
+    }
+  }
+  if (config.withdrawal_order !== undefined) {
+    if (
+      !Array.isArray(config.withdrawal_order) ||
+      config.withdrawal_order.some((entry) => typeof entry !== "string")
+    ) {
+      throw new Error("withdrawal_order must be a list of account IDs.");
+    }
+  }
+  if (config.ltc_funding_mode !== undefined) {
+    if (
+      typeof config.ltc_funding_mode !== "string" ||
+      !["self_fund", "home_equity", "insurance"].includes(config.ltc_funding_mode)
+    ) {
+      throw new Error("ltc_funding_mode must be 'self_fund', 'home_equity', or 'insurance'.");
+    }
+  }
+  const debts = (config.debts ?? []) as Record<string, unknown>[];
+  const debtIds = new Set<string>();
+  debts.forEach((debt, index) => {
+    if (typeof debt.id !== "string" || !debt.id.trim())
+      throw new Error(`debts[${index}].id must be nonempty text.`);
+    if (debtIds.has(debt.id)) throw new Error(`debts[${index}].id duplicates another debt.`);
+    debtIds.add(debt.id);
+    if (debt.balance !== undefined) {
+      const bal = finiteNumber(debt.balance, `debts[${index}].balance`);
+      if (bal < 0) throw new Error(`debts[${index}].balance must be >= 0.`);
+    }
+    if (debt.interest_rate !== undefined) {
+      const rate = finiteNumber(debt.interest_rate, `debts[${index}].interest_rate`);
+      if (rate < 0 || rate > 1) throw new Error(`debts[${index}].interest_rate must be in [0, 1].`);
+    }
+    if (debt.monthly_payment !== undefined) {
+      const pmt = finiteNumber(debt.monthly_payment, `debts[${index}].monthly_payment`);
+      if (pmt < 0) throw new Error(`debts[${index}].monthly_payment must be >= 0.`);
+    }
+  });
+  const reverseMortgages = (config.reverse_mortgages ?? []) as Record<string, unknown>[];
+  reverseMortgages.forEach((rm, index) => {
+    if (rm.id !== undefined && (typeof rm.id !== "string" || !rm.id.trim())) {
+      throw new Error(`reverse_mortgages[${index}].id must be nonempty text.`);
+    }
+    if (rm.ltv_pct !== undefined) {
+      const ltv = finiteNumber(rm.ltv_pct, `reverse_mortgages[${index}].ltv_pct`);
+      if (ltv < 0 || ltv > 1)
+        throw new Error(`reverse_mortgages[${index}].ltv_pct must be in [0, 1].`);
+    }
+    if (rm.interest_rate !== undefined) {
+      const rate = finiteNumber(rm.interest_rate, `reverse_mortgages[${index}].interest_rate`);
+      if (rate < 0 || rate > 1)
+        throw new Error(`reverse_mortgages[${index}].interest_rate must be in [0, 1].`);
+    }
+    if (rm.mip_rate !== undefined) {
+      const mip = finiteNumber(rm.mip_rate, `reverse_mortgages[${index}].mip_rate`);
+      if (mip < 0 || mip > 0.1)
+        throw new Error(`reverse_mortgages[${index}].mip_rate must be in [0, 0.1].`);
+    }
+    if (rm.annual_draw !== undefined) {
+      const draw = finiteNumber(rm.annual_draw, `reverse_mortgages[${index}].annual_draw`);
+      if (draw < 0) throw new Error(`reverse_mortgages[${index}].annual_draw must be >= 0.`);
+    }
   });
   return config;
 }

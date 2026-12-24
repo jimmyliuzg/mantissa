@@ -180,7 +180,8 @@ class RothConversionResult:
     """Result of processing Roth conversions in a year."""
     total_converted: float
     ordinary_income_added: float  # conversions are taxable events
-    conversions: List[dict]  # [{source, target, amount}]
+    conversions: List[dict]  # [{source, target, amount, net_amount, tax_withheld, withholding_rate}]
+    tax_withheld: float = 0.0
 
 
 def _year_active_fraction(start_date: date, end_date: date, year: int) -> float:
@@ -222,6 +223,7 @@ def process_roth_conversions(
     3. Source account is debited, target account is credited
     """
     total = 0.0
+    total_withheld = 0.0
     details = []
 
     for rc in conversions:
@@ -240,22 +242,31 @@ def process_roth_conversions(
         if actual <= 0:
             continue
 
+        withholding_rate = max(0.0, min(0.50, float(getattr(rc, "withholding_rate", 0.0) or 0.0)))
+        withheld = actual * withholding_rate
+        net_to_roth = actual - withheld
+
         # Execute conversion
         balances[rc.source_account] = source_balance - actual
         target_balance = balances.get(rc.target_account, 0)
-        balances[rc.target_account] = target_balance + actual
+        balances[rc.target_account] = target_balance + net_to_roth
 
         total += actual
+        total_withheld += withheld
         details.append({
             "source": rc.source_account,
             "target": rc.target_account,
             "amount": actual,
+            "net_amount": net_to_roth,
+            "tax_withheld": withheld,
+            "withholding_rate": withholding_rate,
         })
 
     return RothConversionResult(
         total_converted=total,
         ordinary_income_added=total,  # conversions are taxable
         conversions=details,
+        tax_withheld=total_withheld,
     )
 
 

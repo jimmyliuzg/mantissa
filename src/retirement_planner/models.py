@@ -7,6 +7,8 @@ from datetime import date
 from enum import Enum
 import json
 
+from .ltc_solver import LTCConfig
+
 
 class MonetaryConvention(Enum):
     """Whether simulation values are expressed in nominal or real dollars.
@@ -126,7 +128,11 @@ class Person:
 ACCOUNT_TAX_DEFAULTS = {
     "401k": "pre_tax", "trad_401k": "pre_tax", "trad_ira": "pre_tax",
     "traditional_ira": "pre_tax", "roth_ira": "roth", "roth_401k": "roth",
+    "403b": "pre_tax", "457b": "pre_tax",
+    "roth_403b": "roth", "roth_457b": "roth",
+    "inherited_ira": "pre_tax", "inherited_roth_ira": "roth",
     "hsa": "tax_exempt", "529": "tax_exempt",
+    "business": "taxable",
 }
 
 
@@ -172,6 +178,11 @@ class Account:
     capital_gain_yield: float = 0.0  # Long-term capital-gain fund distributions.
     qualified_dividend_share: float = 0.0
     reinvest_distributions: bool = True
+    exclude_from_withdrawals: bool = False
+    early_withdrawal_exempt: bool = False
+    turnover_pct: float = 0.0
+    inherited_start_year: Optional[int] = None
+    holdings: List[dict] = field(default_factory=list)
 
     def project_balance(self, years: int, rate: float) -> float:
         return self.balance * (1 + rate) ** years
@@ -195,6 +206,8 @@ class IncomeStream:
     base_salary: Optional[dict] = None   # {"annual": N, "growth_rate": N}
     bonus: Optional["Bonus"] = None
     equity: Optional["EquityComp"] = None
+    stream_type: str = "w2"              # "w2" | "pension" | "annuity" | "passive" | "rental"
+    survivor_benefit_pct: float = 0.0    # [0.0, 1.0] for pension/annuity survivor continuation
 
 
 @dataclass
@@ -269,6 +282,7 @@ class Expense:
     funding_account: str = ""  # Explicit 529 education / in-kind charity source.
     hsa_qualified: bool = False  # Explicit eligibility assertion for nominated HSA funding.
     payment_kind: str = "cash"  # cash or in_kind (charity only).
+    repeat_every_years: Optional[int] = None  # Periodic recurrence interval in years (>= 1)
 
 
 @dataclass
@@ -297,6 +311,21 @@ class Mortgage:
     deductible_debt_limit: float = 750_000
     ca_deductible_debt_limit: float = 1_000_000
     rate_changes: List[dict] = field(default_factory=list)  # explicit scenario dates/rates
+
+
+@dataclass
+class Debt:
+    """Non-mortgage debt item."""
+    id: str
+    name: str
+    debt_type: str = "personal"  # "auto" | "student" | "credit_card" | "personal" | "other"
+    balance: float = 0.0
+    interest_rate: float = 0.06
+    monthly_payment: float = 0.0
+    start_date: date = field(default_factory=lambda: date(2025, 1, 1))
+    end_date: Optional[date] = None
+    minimum_payment: Optional[float] = None
+    is_tax_deductible: bool = False
 
 
 @dataclass
@@ -347,6 +376,24 @@ class HousingEvent:
     mortgage_deduction_kind: str = "none"
     deductible_debt_limit: float = 750_000
     ca_deductible_debt_limit: float = 1_000_000
+    new_state: Optional[str] = None
+
+
+@dataclass
+class ReverseMortgage:
+    """HECM reverse mortgage line of credit."""
+    id: str
+    name: str = "HECM Line of Credit"
+    property_id: str = ""
+    enabled: bool = True
+    start_year: int = 2026
+    initial_principal_limit: float = 0.0
+    ltv_pct: float = 0.50
+    interest_rate: float = 0.065
+    mip_rate: float = 0.005
+    annual_draw: float = 0.0
+    use_as_liquidity_backstop: bool = True
+    credit_line_growth: bool = True
 
 
 @dataclass
@@ -359,6 +406,7 @@ class RothConversion:
     start_date: date
     end_date: date
     annual_amount: float
+    withholding_rate: float = 0.0
 
 
 @dataclass
@@ -390,12 +438,15 @@ class SocialSecurity:
     """Social Security configuration."""
     # Primary person
     primary_benefit_at_67: float = 3000  # Monthly benefit at age 67
-    primary_claiming_age: int = 67
+    primary_claiming_age: float = 67
     # Spouse
     spouse_benefit_at_67: float = 2500
-    spouse_claiming_age: int = 67
+    spouse_claiming_age: float = 67
     # COLA
     cola_rate: float = 0.0254  # Tied to inflation
+    spousal_topup_enabled: bool = False
+    benefit_reduction_pct: float = 0.0
+    benefit_reduction_year: Optional[int] = None
 
 
 @dataclass
@@ -511,6 +562,14 @@ class Scenario:
     withdrawal_access_policy: str = "penalty_free"
     policy: Optional[dict] = None  # Versioned rules forecasts, independent of published catalog.
     contribution_policy: dict = field(default_factory=dict)  # Explicit owner eligibility/deduction facts.
+    withdrawal_order_mode: str = "traditional"  # "traditional" | "custom" | "proportional"
+    withdrawal_order: List[str] = field(default_factory=list)
+    debts: List[Debt] = field(default_factory=list)
+    reverse_mortgages: List[ReverseMortgage] = field(default_factory=list)
+    ltc_config: Optional[LTCConfig] = None
+    ltc_funding_mode: str = "self_fund"  # "self_fund" | "home_equity" | "insurance"
+    ltc_insurance_annual_premium: float = 0.0
+    medicare_config: Optional[dict] = None
 
     def to_dict(self) -> dict:
         """Convert to JSON-serializable dict."""

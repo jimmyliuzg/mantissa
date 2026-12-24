@@ -95,6 +95,40 @@ export function markdownReport(name: string, result: RunResult): string {
   return lines.join("\n");
 }
 
+export function extendedCashFlowCsv(result: RunResult): string {
+  const keys = [
+    "year",
+    "primaryAge",
+    "spouseAge",
+    "activeState",
+    "income",
+    "plannedExpenses",
+    "expenses",
+    "ltcExpenses",
+    "medicareBaseExpenses",
+    "spendingCut",
+    "taxes",
+    "federalTax",
+    "stateTax",
+    "payrollTax",
+    "irmaaSurcharge",
+    "rmdTotal",
+    "inheritedRmdTotal",
+    "rothConversionsExecuted",
+    "withdrawals",
+    "contributions",
+    "fundingShortfall",
+    "netCashFlow",
+    "netWorth",
+  ] as const;
+  const cell = (value: unknown) =>
+    `"${String(Array.isArray(value) ? value.join("; ") : (value ?? "")).replace(/"/g, '""')}"`;
+  return [
+    keys.join(","),
+    ...result.cashFlow.map((row) => keys.map((key) => cell(row[key])).join(",")),
+  ].join("\r\n");
+}
+
 export function downloadFile(contents: string, name: string, type: string) {
   const url = URL.createObjectURL(new Blob([contents], { type }));
   const a = document.createElement("a");

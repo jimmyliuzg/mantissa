@@ -118,12 +118,19 @@ class WithdrawalEngine:
         start_year=None,
         contribution_policy=None,
         rule_registry=None,
+        withdrawal_order_mode: str = "traditional",
+        withdrawal_order: Optional[List[str]] = None,
+        retirement_dates: Optional[Dict[str, date]] = None,
     ):
         self.accounts = accounts
         self.cost_basis = cost_basis
         self.access_policy = access_policy
         self.access_start_year = start_year or datetime.now().year
         self.birth_dates = birth_dates or {}
+        self.retirement_dates = retirement_dates or {}
+        self.active_owners = None
+        self.withdrawal_order_mode = withdrawal_order_mode or "traditional"
+        self.withdrawal_order = list(withdrawal_order or [])
         self.access = AccessLedger(accounts, start_year or datetime.now().year)
         self.nominal_factor = 1.0
         self.owner_map = {}
@@ -131,6 +138,7 @@ class WithdrawalEngine:
         self.sale_date = None
         self._withdrawals: List[WithdrawalResult] = []
         self.last_rmds_by_account: Dict[str, float] = {}
+        self.last_inherited_rmds_by_account: Dict[str, float] = {}
         self.rmd_reference_balances = None
         self.rmd_year = None
         self.rules = rule_registry or RuleRegistry()
@@ -146,6 +154,11 @@ class WithdrawalEngine:
         )
         self._pretax_accounts = [
             (aid, a) for aid, a in accounts.items() if a.tax_treatment == "pre_tax"
+        ]
+        self._inherited_accounts = [
+            (aid, a)
+            for aid, a in accounts.items()
+            if a.account_type in {"inherited_ira", "inherited_roth_ira"}
         ]
         self._liquid_taxable = [
             (aid, a)
@@ -196,6 +209,7 @@ class WithdrawalEngine:
         """Reset withdrawals for a new year."""
         self._withdrawals = []
         self.last_rmds_by_account = {}
+        self.last_inherited_rmds_by_account = {}
 
     @staticmethod
     def calculate_rmd(account_balance: float, age: int) -> float:
@@ -229,6 +243,7 @@ class WithdrawalEngine:
         sale_date: Optional[date] = None,
         owner_map: Optional[Dict[str, str]] = None,
         access_date: Optional[date] = None,
+        active_owners: Optional[set] = None,
     ) -> List[WithdrawalResult]:
         """Withdraw from accounts in tax-efficient order until *needed* is met.
 
@@ -241,19 +256,100 @@ class WithdrawalEngine:
         self.owner_map = owner_map or {}
         self.owner_ages = {"primary": primary_age, "spouse": spouse_age}
         self.sale_date = access_date or sale_date or date(year, 1, 1)
+        self.active_owners = active_owners
 
-        # Step 1: Force RMDs from pre-tax accounts (age 73+)
-        if self._pretax_accounts and (primary_age >= 70 or spouse_age >= 70):
+        # Step 1: Force RMDs from pre-tax accounts (age 73+) & inherited 10-yr distributions
+        has_inherited = bool(self._inherited_accounts)
+        if (self._pretax_accounts and (primary_age >= 70 or spouse_age >= 70)) or has_inherited:
             remaining = self._withdraw_rmds(
                 balances, primary_age, spouse_age, remaining, owner_map
             )
 
-        # Step 2: Taxable brokerage
-        if remaining > 0.0:
+        if remaining <= 0.0:
+            return self._withdrawals
+
+        mode = self.withdrawal_order_mode
+        if mode == "custom":
+            seen = set()
+            for aid in self.withdrawal_order:
+                if remaining <= 0.0:
+                    break
+                if aid in seen:
+                    continue
+                account = self.accounts.get(aid)
+                if account is None:
+                    continue
+                if (
+                    not account.liquid
+                    or account.account_type in {"real_estate", "vehicle", "529"}
+                    or getattr(account, "exclude_from_withdrawals", False)
+                ):
+                    continue
+                seen.add(aid)
+                remaining = self._withdraw_bucket(
+                    balances, remaining, [(aid, account)], self._tax_treatment_for(account)
+                )
+            if remaining > 0.0:
+                for bucket, tt in (
+                    (self._liquid_taxable, "capital_gains"),
+                    (self._liquid_pretax, "ordinary"),
+                    (self._liquid_hsa, "ordinary"),
+                    (self._liquid_roth, "tax_free"),
+                ):
+                    if remaining <= 0.0:
+                        break
+                    rem_bucket = [(aid, a) for aid, a in bucket if aid not in seen]
+                    if rem_bucket:
+                        remaining = self._withdraw_bucket(balances, remaining, rem_bucket, tt)
+        elif mode == "proportional":
+            avail_map: Dict[str, float] = {}
+            for aid, account in self.accounts.items():
+                if (
+                    not account.liquid
+                    or account.account_type in {"real_estate", "vehicle", "529"}
+                    or getattr(account, "exclude_from_withdrawals", False)
+                ):
+                    continue
+                bal = balances.get(aid, 0.0)
+                if bal <= 0.0:
+                    continue
+                avail = self.available(account, bal)
+                if avail > 0.0:
+                    avail_map[aid] = avail
+            total_avail = sum(avail_map.values())
+            if total_avail > 0.0:
+                if remaining >= total_avail:
+                    draws = [(aid, avail) for aid, avail in avail_map.items()]
+                else:
+                    target = remaining
+                    draws = [
+                        (aid, min(avail, target * avail / total_avail))
+                        for aid, avail in avail_map.items()
+                    ]
+                    residual = target - sum(d for _, d in draws)
+                    if 1e-9 < residual < 0.01:
+                        for idx in range(len(draws) - 1, -1, -1):
+                            aid, d = draws[idx]
+                            cap = avail_map[aid] - d
+                            if cap > 0.0:
+                                add = min(residual, cap)
+                                draws[idx] = (aid, d + add)
+                                residual -= add
+                                if residual <= 1e-12:
+                                    break
+                for aid, draw in draws:
+                    if draw <= 0.0:
+                        continue
+                    account = self.accounts[aid]
+                    self._apply_single_withdrawal(
+                        aid, account, balances, draw, self._tax_treatment_for(account)
+                    )
+                    remaining = max(0.0, remaining - draw)
+        else:
+            # Traditional: Taxable -> Pre-tax -> HSA -> Roth
             remaining = self._withdraw_bucket(
                 balances, remaining, self._liquid_taxable, "capital_gains"
             )
-            # Step 3: Pre-tax (401k, traditional IRA) + HSA
             if remaining > 0.0:
                 remaining = self._withdraw_bucket(
                     balances, remaining, self._liquid_pretax, "ordinary"
@@ -262,7 +358,6 @@ class WithdrawalEngine:
                     remaining = self._withdraw_bucket(
                         balances, remaining, self._liquid_hsa, "ordinary"
                     )
-                    # Step 4: Roth (last resort)
                     if remaining > 0.0:
                         remaining = self._withdraw_bucket(
                             balances, remaining, self._liquid_roth, "tax_free"
@@ -281,6 +376,8 @@ class WithdrawalEngine:
         """Force RMDs from all pre-tax accounts, return remaining shortfall."""
         groups: Dict[tuple, List[Tuple[str, float]]] = {}
         for account_id, account in self._pretax_accounts:
+            if account.account_type in {"inherited_ira", "inherited_roth_ira"}:
+                continue
             balance = balances.get(account_id, 0.0)
             if balance <= 0:
                 continue
@@ -317,11 +414,27 @@ class WithdrawalEngine:
                 if total_balance > 0 and total_rmd > 0:
                     rmds[aid] = total_rmd * balance / total_balance
 
-        if not rmds:
+        inherited_dists: List[Tuple[str, Account, float, str]] = []
+        if self._inherited_accounts and self.rmd_year is not None:
+            for aid, account in self._inherited_accounts:
+                balance = balances.get(aid, 0.0)
+                if balance <= 0:
+                    continue
+                start_yr = account.inherited_start_year or self.access_start_year
+                if self.rmd_year >= start_yr:
+                    end_yr = start_yr + 10
+                    rem = max(1, end_yr - self.rmd_year + 1)
+                    mandatory = balance if self.rmd_year >= end_yr else balance / rem
+                    actual = min(mandatory, balance)
+                    if actual > 0:
+                        tt = "ordinary" if account.account_type == "inherited_ira" else "tax_free"
+                        inherited_dists.append((aid, account, actual, tt))
+
+        if not rmds and not inherited_dists:
             return remaining
 
         capped = {aid: min(rmd, balances.get(aid, 0.0)) for aid, rmd in rmds.items()}
-        total_capped = sum(capped.values())
+        total_capped = sum(capped.values()) + sum(act for _, _, act, _ in inherited_dists)
 
         original_need = remaining
         for account_id, amount in capped.items():
@@ -340,6 +453,26 @@ class WithdrawalEngine:
                     tax_treatment="ordinary",
                     taxable_amount=actual,
                     capital_gain=max(0.0, gain),
+                )
+            )
+            remaining = max(0.0, remaining - actual)
+
+        for aid, account, actual, tt in inherited_dists:
+            balance = balances[aid]
+            actual = min(actual, balance)
+            if actual <= 0:
+                continue
+            balances[aid] = balance - actual
+            self.last_rmds_by_account[aid] = self.last_rmds_by_account.get(aid, 0.0) + actual
+            self.last_inherited_rmds_by_account[aid] = self.last_inherited_rmds_by_account.get(aid, 0.0) + actual
+            self._withdrawals.append(
+                WithdrawalResult(
+                    account_id=aid,
+                    account_type=account.account_type,
+                    amount=actual,
+                    tax_treatment=tt,
+                    taxable_amount=actual if tt == "ordinary" else 0.0,
+                    capital_gain=0.0,
                 )
             )
             remaining = max(0.0, remaining - actual)
@@ -381,9 +514,32 @@ class WithdrawalEngine:
             return res
         return self.owner_ages.get(owner, 0) >= age
 
+    def _is_owner_retired(self, account) -> bool:
+        owner = self._owner(account)
+        if self.active_owners is not None:
+            return owner not in self.active_owners
+        ret_date = self.retirement_dates.get(owner)
+        if ret_date is not None:
+            check_date = date(self.rmd_year, 1, 1) if self.rmd_year is not None else self.sale_date
+            if check_date is not None:
+                return check_date >= ret_date
+        return False
+
+    @staticmethod
+    def _tax_treatment_for(account: Account) -> str:
+        if account.tax_treatment == "taxable":
+            return "capital_gains"
+        if account.tax_treatment == "roth":
+            return "tax_free"
+        return "ordinary"
+
     def available(self, account, balance):
         if not account.liquid or account.account_type in {"real_estate", "vehicle", "529"}:
             return 0.0
+        if getattr(account, "exclude_from_withdrawals", False):
+            return 0.0
+        if account.account_type in {"inherited_ira", "inherited_roth_ira"}:
+            return balance
         if account.account_type == "hsa":
             return (
                 balance
@@ -393,8 +549,14 @@ class WithdrawalEngine:
         if self.access_policy == "unrestricted" or account.tax_treatment == "taxable":
             return balance
         if account.tax_treatment == "pre_tax":
+            if getattr(account, "early_withdrawal_exempt", False):
+                return balance
+            if account.account_type == "457b" and self._is_owner_retired(account):
+                return balance
             return balance if self._old_enough(account, 59.5) else 0.0
         if account.tax_treatment == "roth":
+            if getattr(account, "early_withdrawal_exempt", False):
+                return balance
             owner = self._owner(account)
             old = self._old_enough(account, 59.5)
             if account.account_type != "roth_ira":
@@ -408,6 +570,45 @@ class WithdrawalEngine:
                     self.access.available_principal(owner, self.rmd_year, old) / self.nominal_factor,
                 )
         return 0.0
+
+    def _apply_single_withdrawal(
+        self,
+        account_id: str,
+        account: Account,
+        balances: Dict[str, float],
+        withdraw: float,
+        tax_treatment: str,
+    ) -> None:
+        balance = balances.get(account_id, 0.0)
+        capital_gain = 0.0
+        taxable_amount = 0.0
+        if tax_treatment == "capital_gains" and balance > 0.0:
+            basis_used = self.cost_basis.debit_basis(
+                account_id, self.cost_basis.get_basis(account_id) * withdraw / balance
+            )
+            capital_gain = (
+                0.0
+                if account.account_type in {"checking", "cash", "savings", "money_market"}
+                else withdraw - basis_used
+            )
+            taxable_amount = capital_gain
+        elif tax_treatment == "ordinary":
+            taxable_amount = withdraw
+
+        if account.tax_treatment == "roth" and account.account_type == "roth_ira":
+            self.access.consume(self._owner(account), withdraw * self.nominal_factor)
+        balances[account_id] = balance - withdraw
+
+        self._withdrawals.append(
+            WithdrawalResult(
+                account_id=account_id,
+                account_type=account.account_type,
+                amount=withdraw,
+                tax_treatment=tax_treatment,
+                taxable_amount=taxable_amount,
+                capital_gain=capital_gain,
+            )
+        )
 
     def _withdraw_bucket(
         self,
@@ -578,7 +779,7 @@ class WithdrawalEngine:
             for owner, value in (wages_by_owner or {}).items()
         }
         remaining = available_savings
-        owner_deferrals, ira_consumed, ira_consumed_by_type, hsa_consumed = {}, {}, {}, {}
+        owner_deferrals, owner_457b_deferrals, ira_consumed, ira_consumed_by_type, hsa_consumed = {}, {}, {}, {}, {}
         for account in self._eligible_contrib:
             if remaining <= 0:
                 break
@@ -589,7 +790,8 @@ class WithdrawalEngine:
             ):
                 continue
             kind, owner = account.account_type, (account.owner or "primary").lower()
-            workplace = kind in {"401k", "trad_401k", "roth_401k"}
+            is_457b = kind in {"457b", "roth_457b"}
+            workplace = kind in {"401k", "trad_401k", "roth_401k", "403b", "roth_403b", "457b", "roth_457b"}
             if workplace and active_owners is not None and owner not in active_owners:
                 continue
             cap = account.contribution_caps_by_year.get(year, account.annual_contribution_cap)
@@ -607,10 +809,13 @@ class WithdrawalEngine:
                     else 0
                 )
                 owner_limit = legal / monetary_factor
+                deferral_bucket = owner_457b_deferrals if is_457b else owner_deferrals
                 if wages_by_owner is not None:
-                    owner_limit = min(owner_limit, wages_by_owner.get(owner, 0.0))
-                employee = min(employee, max(0.0, owner_limit - owner_deferrals.get(owner, 0.0)))
-                owner_deferrals[owner] = owner_deferrals.get(owner, 0.0) + employee
+                    total_workplace = owner_deferrals.get(owner, 0.0) + owner_457b_deferrals.get(owner, 0.0)
+                    wage_rem = max(0.0, wages_by_owner.get(owner, 0.0) - total_workplace)
+                    owner_limit = min(owner_limit, deferral_bucket.get(owner, 0.0) + wage_rem)
+                employee = min(employee, max(0.0, owner_limit - deferral_bucket.get(owner, 0.0)))
+                deferral_bucket[owner] = deferral_bucket.get(owner, 0.0) + employee
             decision = service.limit_for(
                 kind,
                 owner,

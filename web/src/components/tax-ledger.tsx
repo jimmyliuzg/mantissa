@@ -10,8 +10,8 @@ interface TaxLedgerProps {
   units: string;
 }
 
-const H = 210;
-const M = { top: 18, right: 16, bottom: 28, left: 60 };
+const H = 228;
+const M = { top: 18, right: 44, bottom: 28, left: 60 };
 
 export function TaxLedger({ rows, retirementYear, units }: TaxLedgerProps) {
   const [wrapRef, width] = useElementWidth<HTMLDivElement>(880);
@@ -40,8 +40,28 @@ export function TaxLedger({ rows, retirementYear, units }: TaxLedgerProps) {
   const xAt = (i: number) => M.left + (i + 0.5) * groupW;
   const maxTax = Math.max(...rows.map((r) => r.taxes), 1) * 1.1;
   const yAt = (v: number) => M.top + innerH - (v / maxTax) * innerH;
+  const maxRate =
+    Math.max(
+      ...rows.map((r) => Math.max(r.effectiveTaxRate ?? 0, r.marginalFederalRate ?? 0)),
+      0.35,
+    ) * 1.1;
+  const yRate = (v: number) => M.top + innerH - (v / maxRate) * innerH;
   const yTicks = [0, maxTax / 2, maxTax];
+  const rateTicks = [0, maxRate / 2, maxRate];
   const xTicks = xTickIndices(rows.length, innerW);
+  const hasRates = rows.some(
+    (r) => r.effectiveTaxRate !== undefined || r.marginalFederalRate !== undefined,
+  );
+  const effPath = hasRates
+    ? rows
+        .map((r, i) => `${i === 0 ? "M" : "L"} ${xAt(i)} ${yRate(r.effectiveTaxRate ?? 0)}`)
+        .join(" ")
+    : "";
+  const margPath = hasRates
+    ? rows
+        .map((r, i) => `${i === 0 ? "M" : "L"} ${xAt(i)} ${yRate(r.marginalFederalRate ?? 0)}`)
+        .join(" ")
+    : "";
 
   const idx = cursor;
   const cur = idx !== null ? rows[idx] : undefined;
@@ -112,6 +132,47 @@ export function TaxLedger({ rows, retirementYear, units }: TaxLedgerProps) {
             {totalRmd > 0 && <span class="pill">Cumulative RMDs: {fmtMoney(totalRmd)}</span>}
           </div>
         )}
+        <div class="chart-legend">
+          {hasBreakdown ? (
+            <>
+              <span class="legend-item">
+                <span class="legend-swatch" style={{ background: "var(--series-taxes)" }} />
+                Federal
+              </span>
+              <span class="legend-item">
+                <span class="legend-swatch" style={{ background: "var(--warn-line)" }} />
+                State
+              </span>
+              <span class="legend-item">
+                <span class="legend-swatch" style={{ background: "var(--series-income)" }} />
+                Payroll (FICA)
+              </span>
+            </>
+          ) : (
+            <span class="legend-item">
+              <span class="legend-swatch" style={{ background: "var(--series-taxes)" }} />
+              Total taxes
+            </span>
+          )}
+          {hasRates && (
+            <>
+              <span class="legend-item">
+                <span
+                  class="legend-swatch legend-swatch--line"
+                  style={{ background: "var(--accent)" }}
+                />
+                Effective tax rate
+              </span>
+              <span class="legend-item">
+                <span
+                  class="legend-swatch legend-swatch--dashed"
+                  style={{ borderColor: "var(--acct-taxable)" }}
+                />
+                Marginal fed rate
+              </span>
+            </>
+          )}
+        </div>
         <div class="chart-wrap" ref={wrapRef}>
           <svg
             width={width}
@@ -138,16 +199,63 @@ export function TaxLedger({ rows, retirementYear, units }: TaxLedgerProps) {
                 stroke-opacity="0.1"
               />
             ))}
-            {rows.map((row, i) => (
-              <rect
-                key={row.year}
-                x={xAt(i) - barW / 2}
-                y={yAt(row.taxes)}
-                width={barW}
-                height={Math.max(0, yAt(0) - yAt(row.taxes))}
-                class="series series--taxes-bar"
+            {rows.map((row, i) => {
+              if (!hasBreakdown) {
+                return (
+                  <rect
+                    key={row.year}
+                    x={xAt(i) - barW / 2}
+                    y={yAt(row.taxes)}
+                    width={barW}
+                    height={Math.max(0, yAt(0) - yAt(row.taxes))}
+                    class="series series--taxes-bar"
+                  />
+                );
+              }
+              const fed = Math.max(0, row.federalTax ?? 0);
+              const state = Math.max(0, row.stateTax ?? 0);
+              const payroll = Math.max(0, row.payrollTax ?? 0);
+              const other = Math.max(0, row.taxes - (fed + state + payroll));
+              const segments = [
+                { key: "fed", val: fed + other, fill: "var(--series-taxes)" },
+                { key: "state", val: state, fill: "var(--warn-line)" },
+                { key: "payroll", val: payroll, fill: "var(--series-income)" },
+              ];
+              let running = 0;
+              return (
+                <g key={row.year}>
+                  {segments.map((seg) => {
+                    if (seg.val <= 0) return null;
+                    const yTop = yAt(running + seg.val);
+                    const yBot = yAt(running);
+                    running += seg.val;
+                    return (
+                      <rect
+                        key={seg.key}
+                        x={xAt(i) - barW / 2}
+                        y={yTop}
+                        width={barW}
+                        height={Math.max(0, yBot - yTop)}
+                        fill={seg.fill}
+                        fill-opacity="0.85"
+                      />
+                    );
+                  })}
+                </g>
+              );
+            })}
+            {hasRates && effPath && (
+              <path d={effPath} fill="none" stroke="var(--accent)" stroke-width="1.8" />
+            )}
+            {hasRates && margPath && (
+              <path
+                d={margPath}
+                fill="none"
+                stroke="var(--acct-taxable)"
+                stroke-width="1.5"
+                stroke-dasharray="4 3"
               />
-            ))}
+            )}
             {cur && idx !== null && (
               <line x1={xAt(idx)} x2={xAt(idx)} y1={M.top} y2={H - M.bottom} class="chart-guide" />
             )}
@@ -163,6 +271,19 @@ export function TaxLedger({ rows, retirementYear, units }: TaxLedgerProps) {
                 {fmtMoney(v)}
               </text>
             ))}
+            {hasRates &&
+              rateTicks.map((v) => (
+                <text
+                  key={`r-${v}`}
+                  x={width - M.right + 6}
+                  y={yRate(v) + 3}
+                  text-anchor="start"
+                  font-size="10"
+                  fill="var(--accent)"
+                >
+                  {fmtPct(v)}
+                </text>
+              ))}
             {xTicks.map((i) => {
               const row = rows[i];
               if (!row) return null;

@@ -17,6 +17,7 @@ import numpy as np
 from .engine import RetirementPlanner
 from .historical_data import HISTORICAL_YEARS, _HISTORICAL_SNP500_VALUES
 from .household import MortalityModel
+from .ltc_solver import ltc_probability_by_age
 
 MAX_SAFE_SEED = 2**53 - 1
 
@@ -237,6 +238,40 @@ class MonteCarloEngine:
             elif return_volatility > 0.0:
                 shocks = rng.normal(size=(num_simulations, num_years, 2))
 
+        ltc_events: Optional[List[List[Dict[str, Any]]]] = None
+        ltc_config = getattr(self.planner.scenario, "ltc_config", None)
+        if ltc_config is not None:
+            ltc_rng = np.random.default_rng(effective_seed ^ 0x4C5443)
+            primary_start_age = self.planner.start_year - primary_birth_year
+            ltc_events = []
+            for sim_i in range(num_simulations):
+                sim_max_age = (
+                    death_ages[sim_i]
+                    if (stochastic and death_ages is not None)
+                    else primary.longevity_age
+                )
+                sim_events: List[Dict[str, Any]] = []
+                age = primary_start_age
+                while age <= sim_max_age:
+                    if ltc_config.start_age <= age <= ltc_config.end_age:
+                        if ltc_rng.random() < ltc_probability_by_age(age, ltc_config):
+                            dur_draw = int(round(float(ltc_rng.normal(ltc_config.mean_duration, 1.0))))
+                            duration = max(ltc_config.min_duration, min(ltc_config.max_duration, dur_draw))
+                            years_from_start = max(0, age - primary_start_age)
+                            inflated_cost = float(
+                                ltc_config.annual_cost * ((1.0 + ltc_config.ltc_inflation) ** years_from_start)
+                            )
+                            sim_events.append({
+                                "start_age": int(age),
+                                "duration_years": int(duration),
+                                "annual_cost": inflated_cost,
+                                "copay_pct": float(ltc_config.copay_pct),
+                            })
+                            age += duration
+                            continue
+                    age += 1
+                ltc_events.append(sim_events)
+
         return {
             "effective_seed": effective_seed,
             "method": method,
@@ -249,6 +284,7 @@ class MonteCarloEngine:
             "shocks": shocks,
             "historical_start_indices": historical_start_indices,
             "death_ages": death_ages,
+            "ltc_events": ltc_events,
         }
 
     def run_chunk(
@@ -263,6 +299,7 @@ class MonteCarloEngine:
         shocks_chunk=None,
         historical_start_indices: Optional[List[int]] = None,
         death_ages: Optional[List[int]] = None,
+        ltc_events: Optional[List[List[Dict[str, Any]]]] = None,
         rng=None,
     ) -> List[Dict[str, Any]]:
         """Execute a chunk of *count* simulations using pre-generated draws."""
@@ -281,6 +318,8 @@ class MonteCarloEngine:
             raise ValueError("historical_start_indices length is smaller than count")
         if death_ages is not None and len(death_ages) < count:
             raise ValueError("death_ages length is smaller than count")
+        if ltc_events is not None and len(ltc_events) < count:
+            raise ValueError("ltc_events length is smaller than count")
 
         if count == 0:
             return []
@@ -289,6 +328,7 @@ class MonteCarloEngine:
         supports_shocks = accepts_varkw or "shocks" in param_names
         supports_historical = accepts_varkw or "historical_returns" in param_names
         supports_death_age = accepts_varkw or "death_age_override" in param_names
+        supports_ltc = accepts_varkw or "ltc_events_override" in param_names
 
         results: List[Dict[str, Any]] = []
         if method == "historical":
@@ -308,6 +348,8 @@ class MonteCarloEngine:
                 }
                 if stochastic and death_ages is not None and supports_death_age:
                     kwargs["death_age_override"] = death_ages[i]
+                if ltc_events is not None and supports_ltc:
+                    kwargs["ltc_events_override"] = ltc_events[i]
                 if supports_historical:
                     result = self.planner.run_single_simulation(
                         scenario,
@@ -335,6 +377,8 @@ class MonteCarloEngine:
                     kwargs["shocks"] = shocks_chunk[i]
                 if stochastic and death_ages is not None and supports_death_age:
                     kwargs["death_age_override"] = death_ages[i]
+                if ltc_events is not None and supports_ltc:
+                    kwargs["ltc_events_override"] = ltc_events[i]
                 result = self.planner.run_single_simulation(
                     scenario,
                     return_volatility,
@@ -562,6 +606,7 @@ class MonteCarloEngine:
             shocks_chunk=prepared["shocks"],
             historical_start_indices=prepared["historical_start_indices"],
             death_ages=prepared["death_ages"],
+            ltc_events=prepared["ltc_events"],
         )
         return self.aggregate_results(
             results,

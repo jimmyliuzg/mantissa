@@ -18,7 +18,7 @@ from typing import Any, Mapping, Optional
 
 
 IRA_TYPES = {"trad_ira", "traditional_ira", "roth_ira"}
-WORKPLACE_TYPES = {"401k", "trad_401k", "roth_401k", "403b", "tsp"}
+WORKPLACE_TYPES = {"401k", "trad_401k", "roth_401k", "403b", "roth_403b", "457b", "roth_457b", "tsp"}
 
 
 @dataclass(frozen=True)

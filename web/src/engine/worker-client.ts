@@ -1,5 +1,5 @@
 import type { McAggregateSpec, McChunkSpec, McPrepareResult } from "./pyodide";
-import type { Engine, RunOptions, RunResult } from "./types";
+import type { Engine, EngineRpcMethod, RunOptions, RunResult } from "./types";
 
 type WorkerLike = Pick<Worker, "postMessage" | "terminate" | "onmessage" | "onerror">;
 
@@ -29,19 +29,29 @@ interface ActiveJob {
 }
 
 interface QueuedTask {
-  job: ActiveJob;
   kind: "prepare" | "chunk" | "aggregate";
+  job: ActiveJob;
   retries: number;
   payload: Record<string, unknown>;
   onDeterministic?: (partial: RunResult) => void;
   onSuccess: (result: unknown) => void;
 }
 
+interface RpcTask {
+  kind: "rpc";
+  method: EngineRpcMethod;
+  config: unknown;
+  params: unknown;
+  retries: number;
+  resolve: (result: unknown) => void;
+  reject: (error: Error) => void;
+}
+
 interface WorkerSlot {
   index: number;
   worker: WorkerLike | null;
   status: SlotStatus;
-  activeTask: QueuedTask | null;
+  activeTask: QueuedTask | RpcTask | null;
   inFlight: Map<number, InFlightRequest>;
 }
 
@@ -78,6 +88,7 @@ export function createWorkerEngine(
 
   const activeJobs = new Set<ActiveJob>();
   const taskQueue: QueuedTask[] = [];
+  const rpcQueue: RpcTask[] = [];
 
   function hasUsableWorker(): boolean {
     return slots.some((s) => s.status === "idle" || s.status === "busy" || s.status === "booting");
@@ -106,6 +117,8 @@ export function createWorkerEngine(
     bootstrapPromise = null;
     taskQueue.length = 0;
 
+    const pendingRpcs = rpcQueue.splice(0, rpcQueue.length);
+
     for (const slot of slots) {
       const w = slot.worker;
       slot.worker = null;
@@ -117,6 +130,10 @@ export function createWorkerEngine(
       for (const entry of entries) {
         entry.reject(new Error(message));
       }
+    }
+
+    for (const rpc of pendingRpcs) {
+      rpc.reject(new Error(message));
     }
 
     for (const job of Array.from(activeJobs)) {
@@ -165,14 +182,25 @@ export function createWorkerEngine(
       return;
     }
 
-    if (failedTask && !failedTask.job.settled && failedTask.job.jobGeneration === runGeneration) {
-      if (failedTask.retries < MAX_TASK_RETRIES) {
-        taskQueue.unshift({
-          ...failedTask,
-          retries: failedTask.retries + 1,
-        });
-      } else {
-        failJob(failedTask.job, new Error(message));
+    if (failedTask) {
+      if (failedTask.kind === "rpc") {
+        if (failedTask.retries < MAX_TASK_RETRIES) {
+          rpcQueue.unshift({
+            ...failedTask,
+            retries: failedTask.retries + 1,
+          });
+        } else {
+          failedTask.reject(new Error(message));
+        }
+      } else if (!failedTask.job.settled && failedTask.job.jobGeneration === runGeneration) {
+        if (failedTask.retries < MAX_TASK_RETRIES) {
+          taskQueue.unshift({
+            ...failedTask,
+            retries: failedTask.retries + 1,
+          });
+        } else {
+          failJob(failedTask.job, new Error(message));
+        }
       }
     }
 
@@ -256,12 +284,48 @@ export function createWorkerEngine(
     }
   }
 
-  function dispatchToSlot(slot: WorkerSlot, task: QueuedTask): void {
+  function dispatchToSlot(slot: WorkerSlot, task: QueuedTask | RpcTask): void {
     const currentWorker = slot.worker;
     if (!currentWorker) return;
     slot.status = "busy";
     slot.activeTask = task;
     const id = ++nextId;
+
+    if (task.kind === "rpc") {
+      slot.inFlight.set(id, {
+        resolve: (value) => {
+          if (slot.worker === currentWorker && slot.activeTask === task) {
+            slot.activeTask = null;
+            slot.status = "idle";
+          }
+          task.resolve(value);
+          drainQueue();
+        },
+        reject: (error) => {
+          if (slot.worker === currentWorker && slot.activeTask === task) {
+            slot.activeTask = null;
+            slot.status = "idle";
+          }
+          task.reject(error);
+          drainQueue();
+        },
+      });
+
+      try {
+        currentWorker.postMessage({
+          id,
+          kind: "rpc",
+          method: task.method,
+          config: task.config,
+          params: task.params,
+        });
+      } catch (error) {
+        slot.inFlight.delete(id);
+        const msg = error instanceof Error ? error.message : String(error);
+        handleSlotFailure(slot, msg);
+      }
+      return;
+    }
 
     slot.inFlight.set(id, {
       onDeterministic: (partial) => {
@@ -302,9 +366,16 @@ export function createWorkerEngine(
 
   function drainQueue(): void {
     if (!ready) return;
-    while (taskQueue.length > 0) {
+    while (rpcQueue.length > 0 || taskQueue.length > 0) {
       const idleSlot = slots.find((s) => s.status === "idle" && s.worker !== null);
       if (!idleSlot) return;
+      if (rpcQueue.length > 0) {
+        const rpcTask = rpcQueue.shift();
+        if (rpcTask) {
+          dispatchToSlot(idleSlot, rpcTask);
+          continue;
+        }
+      }
       const task = taskQueue.shift();
       if (!task) return;
       if (task.job.settled || task.job.jobGeneration !== runGeneration) {
@@ -415,6 +486,7 @@ export function createWorkerEngine(
               ? prep.historicalStartIndices.slice(start, end)
               : null,
             deathAges: prep?.deathAges ? prep.deathAges.slice(start, end) : null,
+            ltcEventsChunk: prep?.ltcEvents ? prep.ltcEvents.slice(start, end) : null,
           };
 
           taskQueue.push({
@@ -493,6 +565,28 @@ export function createWorkerEngine(
 
     runProgressive(config, options, onDeterministic) {
       return startJob(config, options, true, onDeterministic);
+    },
+
+    callRpc<T = unknown>(
+      method: EngineRpcMethod,
+      config: unknown,
+      params: unknown = {},
+    ): Promise<T> {
+      if (!ready) {
+        return Promise.reject(new Error("Engine is not ready. Retry to load it."));
+      }
+      return new Promise<T>((resolve, reject) => {
+        rpcQueue.push({
+          kind: "rpc",
+          method,
+          config,
+          params,
+          retries: 0,
+          resolve: (val) => resolve(val as T),
+          reject,
+        });
+        drainQueue();
+      });
     },
 
     cancel() {

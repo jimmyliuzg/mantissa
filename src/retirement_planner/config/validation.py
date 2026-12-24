@@ -60,6 +60,8 @@ _SCHEMA_KEYS = {
     "guardrail_floor_pct", "guardrail_ceiling_pct", "legacy_goal", "state",
     "family_size", "policy", "contribution_policy", "savings_order", "surplus_account_id", "monetary_convention", "stress_level",
     "input_metadata", "survivor_expense_ratio", "_comment", "start_year", "balance_date", "tax_inputs", "withdrawal_access_policy",
+    "withdrawal_order_mode", "withdrawal_order", "debts", "reverse_mortgages",
+    "ltc_config", "ltc_funding_mode", "ltc_insurance_annual_premium", "medicare_config",
 }
 
 
@@ -157,6 +159,10 @@ def validate_config(config: dict, strict: bool = False) -> ValidationResult:
     if config.get("withdrawal_access_policy", "penalty_free") not in {"penalty_free", "unrestricted"}:
         _issue(result, "$.withdrawal_access_policy", "must be penalty_free or unrestricted")
 
+    if "withdrawal_order_mode" in config and config["withdrawal_order_mode"] is not None:
+        if config["withdrawal_order_mode"] not in {"traditional", "custom", "proportional"}:
+            _issue(result, "$.withdrawal_order_mode", "must be traditional, custom, or proportional", code="enum")
+
     metadata = config.get("input_metadata", {})
     if not isinstance(metadata, dict):
         _issue(result, "$.input_metadata", "must be an object")
@@ -166,6 +172,10 @@ def validate_config(config: dict, strict: bool = False) -> ValidationResult:
         estimates = metadata.get("estimated_fields", [])
         if not isinstance(estimates, list) or any(not isinstance(p, str) for p in estimates):
             _issue(result, "$.input_metadata.estimated_fields", "must be an array of field paths")
+        if "estate_checklist" in metadata and metadata["estate_checklist"] is not None:
+            ec = metadata["estate_checklist"]
+            if not isinstance(ec, dict) or any(not isinstance(k, str) or not isinstance(v, bool) for k, v in ec.items()):
+                _issue(result, "$.input_metadata.estate_checklist", "must be an object mapping string keys to booleans", code="type")
 
     accounts = config.get("accounts", [])
     if not isinstance(accounts, list):
@@ -212,6 +222,18 @@ def validate_config(config: dict, strict: bool = False) -> ValidationResult:
                 _number(result, account[field_name], f"{path}.{field_name}", -1, 10)
         if "equity_pct" in account:
             _number(result, account["equity_pct"], f"{path}.equity_pct", 0, 1)
+        if "turnover_pct" in account and account["turnover_pct"] is not None:
+            _number(result, account["turnover_pct"], f"{path}.turnover_pct", 0, 1)
+        if "inherited_start_year" in account and account["inherited_start_year"] is not None:
+            isy = account["inherited_start_year"]
+            if isinstance(isy, bool) or not isinstance(isy, int) or not 1900 <= isy <= 2200:
+                _issue(result, f"{path}.inherited_start_year", "must be an integer year from 1900 to 2200", code="range")
+        for bfield in ("exclude_from_withdrawals", "early_withdrawal_exempt"):
+            if bfield in account and not isinstance(account[bfield], bool):
+                _issue(result, f"{path}.{bfield}", "must be a boolean", code="type")
+        if "holdings" in account and account["holdings"] is not None:
+            if not isinstance(account["holdings"], list) or any(not isinstance(h, dict) for h in account["holdings"]):
+                _issue(result, f"{path}.holdings", "must be an array of objects", code="type")
 
     opening_year = config.get("start_year", date.today().year)
     if not isinstance(opening_year, int):
@@ -244,7 +266,7 @@ def validate_config(config: dict, strict: bool = False) -> ValidationResult:
             _issue(result, path, "declared Roth IRA principal requires type roth_ira")
 
     for index, account in enumerate(config.get("accounts", [])):
-        if isinstance(account, dict) and account.get("employer_match", 0) and account.get("type") not in {"401k", "trad_401k", "roth_401k"}:
+        if isinstance(account, dict) and account.get("employer_match", 0) and account.get("type") not in {"401k", "trad_401k", "roth_401k", "403b", "roth_403b", "457b", "roth_457b"}:
             _issue(result, f"$.accounts[{index}].employer_match", "requires a workplace retirement account; declare HSA employer deposits in contribution_policy")
 
     destination_id = config.get("surplus_account_id")
@@ -252,12 +274,20 @@ def validate_config(config: dict, strict: bool = False) -> ValidationResult:
         destination = next((a for a in config.get("accounts", []) if isinstance(a, dict) and a.get("id") == destination_id), None)
         if not isinstance(destination_id, str) or destination is None:
             _issue(result, "$.surplus_account_id", "must reference an existing account", code="reference")
-        elif destination.get("liquid", True) is not True or destination.get("tax_treatment", ACCOUNT_TAX_DEFAULTS.get(destination.get("type"), "taxable")) != "taxable" or destination.get("type") in {"real_estate", "vehicle", "hsa", "529"}:
+        elif destination.get("liquid", destination.get("type") != "business") is not True or destination.get("tax_treatment", ACCOUNT_TAX_DEFAULTS.get(destination.get("type"), "taxable")) != "taxable" or destination.get("type") in {"real_estate", "vehicle", "hsa", "529"}:
             _issue(result, "$.surplus_account_id", "must be a liquid unrestricted taxable account")
 
     for index, account_id in enumerate(config.get("savings_order", [])):
         if account_id not in ids:
             _issue(result, f"$.savings_order[{index}]", f"unknown account '{account_id}'", code="reference")
+
+    if "withdrawal_order" in config and config["withdrawal_order"] is not None:
+        if not isinstance(config["withdrawal_order"], list):
+            _issue(result, "$.withdrawal_order", "must be an array of account ids", code="type")
+        else:
+            for index, account_id in enumerate(config["withdrawal_order"]):
+                if account_id not in ids:
+                    _issue(result, f"$.withdrawal_order[{index}]", f"unknown account '{account_id}'", code="reference")
 
     for index, dep in enumerate(config.get("dependents", [])):
         path = f"$.dependents[{index}]"
@@ -443,6 +473,10 @@ def validate_config(config: dict, strict: bool = False) -> ValidationResult:
                     _issue(result, path + ".payment_kind", "must be cash or in_kind")
                 if item.get("payment_kind") == "in_kind" and not item.get("funding_account"):
                     _issue(result, path, "in-kind gifts need a funding account")
+                if item.get("repeat_every_years") is not None:
+                    rep = item["repeat_every_years"]
+                    if isinstance(rep, bool) or not isinstance(rep, int) or rep < 1:
+                        _issue(result, path + ".repeat_every_years", "must be an integer >= 1", code="range")
             if key == "windfalls":
                 if item.get("wage_owner") not in (None, "primary", "spouse"):
                     _issue(result, path + ".wage_owner", "must be primary or spouse")
@@ -477,6 +511,142 @@ def validate_config(config: dict, strict: bool = False) -> ValidationResult:
                         _number(result, item[field], path + "." + field, 0)
                 if item.get("mortgage_amount", 0) > item.get("purchase_price", 0):
                     _issue(result, path, "mortgage cannot exceed purchase price")
+                new_state = item.get("new_state")
+                if new_state is not None and new_state != "":
+                    if not isinstance(new_state, str) or len(new_state.strip()) != 2 or not new_state.strip().isalpha():
+                        _issue(result, path + ".new_state", "must be a 2-letter US state code", code="invalid")
+
+    for i, stream in enumerate(config.get("income_streams", [])):
+        if not isinstance(stream, dict):
+            continue
+        path = f"$.income_streams[{i}]"
+        if "stream_type" in stream and stream["stream_type"] is not None:
+            if stream["stream_type"] not in {"w2", "pension", "annuity", "passive", "rental"}:
+                _issue(result, path + ".stream_type", "must be w2, pension, annuity, passive, or rental", code="enum")
+        if "survivor_benefit_pct" in stream and stream["survivor_benefit_pct"] is not None:
+            _number(result, stream["survivor_benefit_pct"], path + ".survivor_benefit_pct", 0, 1)
+
+    for i, rc in enumerate(config.get("roth_conversions", [])):
+        if isinstance(rc, dict) and rc.get("withholding_rate") is not None:
+            _number(result, rc["withholding_rate"], f"$.roth_conversions[{i}].withholding_rate", 0, 0.5)
+
+    ss = config.get("social_security")
+    if isinstance(ss, dict):
+        for field_name in ("primary_claiming_age", "spouse_claiming_age"):
+            if field_name in ss and ss[field_name] is not None:
+                _number(result, ss[field_name], f"$.social_security.{field_name}", 62, 70)
+        if "spousal_topup_enabled" in ss and not isinstance(ss["spousal_topup_enabled"], bool):
+            _issue(result, "$.social_security.spousal_topup_enabled", "must be a boolean", code="type")
+        if "benefit_reduction_pct" in ss and ss["benefit_reduction_pct"] is not None:
+            _number(result, ss["benefit_reduction_pct"], "$.social_security.benefit_reduction_pct", 0, 1)
+        if ss.get("benefit_reduction_year") is not None:
+            bry = ss["benefit_reduction_year"]
+            if isinstance(bry, bool) or not isinstance(bry, int) or not 2024 <= bry <= 2200:
+                _issue(result, "$.social_security.benefit_reduction_year", "must be an integer year from 2024 to 2200", code="range")
+
+    if "debts" in config and config["debts"] is not None:
+        if not isinstance(config["debts"], list):
+            _issue(result, "$.debts", "must be an array", code="type")
+        else:
+            debt_ids = set()
+            for i, d in enumerate(config["debts"]):
+                path = f"$.debts[{i}]"
+                if not isinstance(d, dict):
+                    _issue(result, path, "must be an object", code="type")
+                    continue
+                did = d.get("id")
+                if not did or not isinstance(did, str):
+                    _issue(result, f"{path}.id", "required field", code="required")
+                elif did in debt_ids:
+                    _issue(result, f"{path}.id", f"duplicate debt id '{did}'", code="duplicate")
+                else:
+                    debt_ids.add(did)
+                if "debt_type" in d and d["debt_type"] not in {"auto", "student", "credit_card", "personal", "other"}:
+                    _issue(result, f"{path}.debt_type", "must be auto, student, credit_card, personal, or other", code="enum")
+                if "balance" in d:
+                    _number(result, d["balance"], f"{path}.balance", 0)
+                if "interest_rate" in d:
+                    _number(result, d["interest_rate"], f"{path}.interest_rate", 0, 1)
+                if "monthly_payment" in d:
+                    _number(result, d["monthly_payment"], f"{path}.monthly_payment", 0)
+                if d.get("minimum_payment") is not None:
+                    _number(result, d["minimum_payment"], f"{path}.minimum_payment", 0)
+                if d.get("start_date") is not None:
+                    _date(result, d["start_date"], f"{path}.start_date")
+                if d.get("end_date") is not None:
+                    _date(result, d["end_date"], f"{path}.end_date")
+
+    if "reverse_mortgages" in config and config["reverse_mortgages"] is not None:
+        if not isinstance(config["reverse_mortgages"], list):
+            _issue(result, "$.reverse_mortgages", "must be an array", code="type")
+        else:
+            rm_ids = set()
+            for i, rm in enumerate(config["reverse_mortgages"]):
+                path = f"$.reverse_mortgages[{i}]"
+                if not isinstance(rm, dict):
+                    _issue(result, path, "must be an object", code="type")
+                    continue
+                rmid = rm.get("id")
+                if not rmid or not isinstance(rmid, str):
+                    _issue(result, f"{path}.id", "required field", code="required")
+                elif rmid in rm_ids:
+                    _issue(result, f"{path}.id", f"duplicate reverse mortgage id '{rmid}'", code="duplicate")
+                else:
+                    rm_ids.add(rmid)
+                if "ltv_pct" in rm:
+                    _number(result, rm["ltv_pct"], f"{path}.ltv_pct", 0, 1)
+                if "interest_rate" in rm:
+                    _number(result, rm["interest_rate"], f"{path}.interest_rate", 0, 1)
+                if "mip_rate" in rm:
+                    _number(result, rm["mip_rate"], f"{path}.mip_rate", 0, 0.1)
+                if "annual_draw" in rm:
+                    _number(result, rm["annual_draw"], f"{path}.annual_draw", 0)
+                if "initial_principal_limit" in rm:
+                    _number(result, rm["initial_principal_limit"], f"{path}.initial_principal_limit", 0)
+
+    if config.get("ltc_config") is not None:
+        ltc = config["ltc_config"]
+        if not isinstance(ltc, dict):
+            _issue(result, "$.ltc_config", "must be an object", code="type")
+        else:
+            if "base_probability" in ltc:
+                _number(result, ltc["base_probability"], "$.ltc_config.base_probability", 0, 1)
+            if "annual_cost" in ltc:
+                _number(result, ltc["annual_cost"], "$.ltc_config.annual_cost", 0)
+            if "copay_pct" in ltc:
+                _number(result, ltc["copay_pct"], "$.ltc_config.copay_pct", 0, 1)
+            if "asset_shield" in ltc:
+                _number(result, ltc["asset_shield"], "$.ltc_config.asset_shield", 0)
+            if "ltc_inflation" in ltc:
+                _number(result, ltc["ltc_inflation"], "$.ltc_config.ltc_inflation", 0, 1)
+            if "start_age" in ltc:
+                _number(result, ltc["start_age"], "$.ltc_config.start_age", 0, 130)
+            if "end_age" in ltc:
+                _number(result, ltc["end_age"], "$.ltc_config.end_age", 0, 130)
+            sa, ea = ltc.get("start_age", 75), ltc.get("end_age", 100)
+            if (
+                isinstance(sa, (int, float)) and not isinstance(sa, bool)
+                and isinstance(ea, (int, float)) and not isinstance(ea, bool)
+                and sa > ea
+            ):
+                _issue(result, "$.ltc_config.start_age", "must be <= end_age", code="range")
+
+    if "ltc_funding_mode" in config and config["ltc_funding_mode"] is not None:
+        if config["ltc_funding_mode"] not in {"self_fund", "home_equity", "insurance"}:
+            _issue(result, "$.ltc_funding_mode", "must be self_fund, home_equity, or insurance", code="enum")
+    if "ltc_insurance_annual_premium" in config and config["ltc_insurance_annual_premium"] is not None:
+        _number(result, config["ltc_insurance_annual_premium"], "$.ltc_insurance_annual_premium", 0)
+
+    if config.get("medicare_config") is not None:
+        mc = config["medicare_config"]
+        if not isinstance(mc, dict):
+            _issue(result, "$.medicare_config", "must be an object", code="type")
+        else:
+            if "mode" in mc and mc["mode"] not in {"estimator", "itemized"}:
+                _issue(result, "$.medicare_config.mode", "must be estimator or itemized", code="enum")
+            for mf in ("part_b_monthly", "part_d_monthly", "medigap_monthly"):
+                if mf in mc and mc[mf] is not None:
+                    _number(result, mc[mf], f"$.medicare_config.{mf}", 0)
     return result
 
 

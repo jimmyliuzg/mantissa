@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   bootstrap: vi.fn(async () => {}),
   run: vi.fn(),
   cancel: vi.fn(),
+  callRpc: vi.fn(),
 }));
 vi.mock("@engine", () => ({
   engine: {
@@ -15,6 +16,7 @@ vi.mock("@engine", () => ({
     bootstrap: mocks.bootstrap,
     run: mocks.run,
     cancel: mocks.cancel,
+    callRpc: mocks.callRpc,
   },
 }));
 
@@ -22,7 +24,6 @@ import { CashFlowSankey, buildSankeyModel } from "../src/components/cash-flow-sa
 import {
   RothConversionExplorer,
   applyRothScheduleToConfig,
-  buildRothSchedule,
 } from "../src/components/roth-conversion-explorer";
 import {
   SocialSecurityExplorer,
@@ -204,22 +205,20 @@ describe("Cash-Flow Sankey, Roth Explorer, and Social Security Optimizer", () =>
     expect(host.textContent).toContain("2050 · age 73 / 71");
   });
 
-  it("computes bracket-filling Roth schedules, compares against no conversions, and applies to store", async () => {
-    const schedule = buildRothSchedule({
-      rows,
-      strategy: "fill_22",
-      startYear: 2037,
-      endYear: 2037,
-      fixedAmount: 0,
-      maxAnnualCap: 200_000,
-      inflationRate: 0.025,
-    });
-    expect(schedule).toHaveLength(1);
-    expect(schedule[0]!.conversionAmount).toBeGreaterThan(100_000);
-
+  it("optimizes Roth schedule via Python engine RPC, applies to store, and verifies with MC", async () => {
+    const sampleSchedule = [
+      {
+        year: 2037,
+        age: 60,
+        filingStatus: "MFJ",
+        projectedOrdinary: 55_000,
+        targetCeiling: 238_000,
+        conversionAmount: 183_000,
+      },
+    ];
     const updated = applyRothScheduleToConfig(
       baseConfig,
-      schedule,
+      sampleSchedule,
       "401k_a",
       "roth_a",
       "Fill 22% federal bracket",
@@ -227,20 +226,86 @@ describe("Cash-Flow Sankey, Roth Explorer, and Social Security Optimizer", () =>
     expect(updated.roth_conversions).toHaveLength(1);
     expect(updated.roth_conversions[0].source_account).toBe("401k_a");
 
+    mocks.callRpc.mockResolvedValueOnce({
+      objective: "fill_bracket",
+      tax_source: "taxable",
+      source_account: "401k_a",
+      target_account: "roth_a",
+      start_year: 2037,
+      end_year: 2037,
+      schedule: [
+        {
+          year: 2037,
+          age: 60,
+          filing_status: "MFJ",
+          projected_ordinary_nominal: 55_000,
+          target_ceiling_nominal: 238_000,
+          conversion_amount: 183_000,
+          withholding_rate: 0,
+          estimated_marginal_rate: 0.22,
+        },
+      ],
+      roth_conversions: [
+        {
+          id: "roth_opt_2037",
+          name: "Optimized Roth (2037)",
+          source_account: "401k_a",
+          target_account: "roth_a",
+          start_date: "2037-01-01",
+          end_date: "2037-12-31",
+          annual_amount: 183_000,
+        },
+      ],
+      annual_comparison: [
+        {
+          year: 2037,
+          primary_age: 60,
+          rmd_before: 0,
+          rmd_after: 0,
+          effective_tax_rate_before: 0.1,
+          effective_tax_rate_after: 0.16,
+          irmaa_before: 0,
+          irmaa_after: 0,
+          pre_tax_balance_before: 900_000,
+          pre_tax_balance_after: 717_000,
+          roth_balance_before: 180_000,
+          roth_balance_after: 363_000,
+          net_worth_before: 1_080_000,
+          net_worth_after: 1_080_000,
+        },
+      ],
+      summary: {
+        total_converted: 183_000,
+        active_years: 1,
+        lifetime_taxes_before: 540_000,
+        lifetime_taxes_after: 460_000,
+        lifetime_irmaa_before: 12_000,
+        lifetime_irmaa_after: 0,
+        peak_rmd_before: 85_000,
+        peak_rmd_after: 32_000,
+        estate_value_before: 2_500_000,
+        estate_value_after: 2_780_000,
+      },
+    });
+
     const store = createPlanStore(structuredClone(baseConfig), 250, 42, "gaussian");
     act(() =>
       render(h(RothConversionExplorer, { store, rows, method: "gaussian", seed: 42 }), host),
     );
 
-    const runBtn = [...host.querySelectorAll("button")].find(
-      (b) => b.textContent === "Compare with no conversions",
+    const optBtn = [...host.querySelectorAll("button")].find(
+      (b) => b.textContent === "Optimize Roth conversions",
     )!;
     await act(async () => {
-      runBtn.click();
+      optBtn.click();
       await new Promise((r) => setTimeout(r, 15));
     });
-    expect(mocks.run).toHaveBeenCalledTimes(2);
-    expect(host.textContent).toContain("Proposed ladder");
+    expect(mocks.callRpc).toHaveBeenCalledWith(
+      "optimize_roth_conversions",
+      expect.any(Object),
+      expect.objectContaining({ objective: "fill_bracket", tax_source: "taxable" }),
+    );
+    expect(host.textContent).toContain("$183.0k");
 
     const applyBtn = [...host.querySelectorAll("button")].find(
       (b) => b.textContent === "Apply Roth schedule to plan",
@@ -475,18 +540,71 @@ describe("Cash-Flow Sankey, Roth Explorer, and Social Security Optimizer", () =>
     }
   });
 
-  it("dispatches Roth conversion comparison concurrently, keeps column order when ladder resolves first, and handles rejection", async () => {
+  it("dispatches Roth MC verification concurrently, keeps column order when ladder resolves first, and handles rejection", async () => {
+    mocks.callRpc.mockResolvedValueOnce({
+      objective: "fill_bracket",
+      tax_source: "taxable",
+      source_account: "401k_a",
+      target_account: "roth_a",
+      start_year: 2037,
+      end_year: 2037,
+      schedule: [
+        {
+          year: 2037,
+          age: 60,
+          filing_status: "MFJ",
+          projected_ordinary_nominal: 55_000,
+          target_ceiling_nominal: 238_000,
+          conversion_amount: 100_000,
+          withholding_rate: 0,
+          estimated_marginal_rate: 0.22,
+        },
+      ],
+      roth_conversions: [
+        {
+          id: "roth_opt_2037",
+          name: "Optimized Roth (2037)",
+          source_account: "401k_a",
+          target_account: "roth_a",
+          start_date: "2037-01-01",
+          end_date: "2037-12-31",
+          annual_amount: 100_000,
+        },
+      ],
+      annual_comparison: [],
+      summary: {
+        total_converted: 100_000,
+        active_years: 1,
+        lifetime_taxes_before: 540_000,
+        lifetime_taxes_after: 320_000,
+        lifetime_irmaa_before: 0,
+        lifetime_irmaa_after: 0,
+        peak_rmd_before: 80_000,
+        peak_rmd_after: 40_000,
+        estate_value_before: 2_500_000,
+        estate_value_after: 3_300_000,
+      },
+    });
+
     const store = createPlanStore(structuredClone(baseConfig), 250, 42, "gaussian");
     act(() =>
       render(h(RothConversionExplorer, { store, rows, method: "gaussian", seed: 42 }), host),
     );
+
+    const optBtn = [...host.querySelectorAll("button")].find(
+      (b) => b.textContent === "Optimize Roth conversions",
+    )!;
+    await act(async () => {
+      optBtn.click();
+      await new Promise((r) => setTimeout(r, 15));
+    });
 
     const deferreds = [createDeferred<RunResult>(), createDeferred<RunResult>()];
     let callIdx = 0;
     mocks.run.mockImplementation(() => deferreds[callIdx++]!.promise);
 
     const runBtn = [...host.querySelectorAll("button")].find(
-      (b) => b.textContent === "Compare with no conversions",
+      (b) => b.textContent === "Verify with Monte Carlo",
     )!;
     await act(async () => {
       runBtn.click();

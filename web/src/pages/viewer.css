@@ -1207,6 +1207,8 @@
   }
 }
 @media print {
+  .no-print,
+  .full-plan-toolbar,
   .drawer,
   .ws-sidebar,
   .ws-chrome__controls,
@@ -1243,4 +1245,85 @@
   button {
     display: none !important;
   }
+}
+
+/* ---- Phase 2 & 3 Insights, Guardrails, & Full Plan Report ---- */
+.insight-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 10px;
+  margin: 10px 0 12px;
+}
+.insight-kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+}
+.insight-kpi-card strong {
+  font-size: 15px;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.text-bad {
+  color: var(--bad);
+}
+.guardrail-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 10px;
+  margin: 10px 0;
+}
+.guardrail-card {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+}
+.guardrail-card--lower {
+  border-left: 3px solid var(--warn-line);
+}
+.guardrail-card--upper {
+  border-left: 3px solid var(--good);
+}
+.full-plan-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.full-plan-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+}
+.full-plan-jump {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 13px;
+}
+.full-plan-jump a {
+  text-decoration: none;
+  font-weight: 500;
+}
+.full-plan-checklist {
+  list-style: none;
+  padding: 0;
+  margin: 10px 0 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 8px;
 }

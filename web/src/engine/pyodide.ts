@@ -16,7 +16,16 @@
  * No data ever leaves the browser. Run results live only in JS memory.
  */
 
-import type { Engine, Kpis, McResult, RunOptions, RunResult, Warning } from "./types";
+import type {
+  Engine,
+  EngineRpcMethod,
+  Kpis,
+  LtcEventDraw,
+  McResult,
+  RunOptions,
+  RunResult,
+  Warning,
+} from "./types";
 
 const PYODIDE_VERSION = "0.27.7";
 const PYODIDE_CDN = `https://cdn.jsdelivr.net/pyodide/v${PYODIDE_VERSION}/full/`;
@@ -255,6 +264,12 @@ result = {
             "effectiveEquityPct": float(r.get("effective_equity_pct", 1.0) if r.get("effective_equity_pct") is not None else 1.0),
             "investmentGrowthByAccount": _num_dict(r.get("investment_growth_by_account")),
             "accountBalances": _num_dict(r.get("account_balances")),
+            "debtBalancesNominal": _num_dict(r.get("debt_balances_nominal")),
+            "hecmLoanBalancesNominal": _num_dict(r.get("hecm_loan_balances_nominal")),
+            "activeState": str(r.get("active_state") or ""),
+            "ltcExpenses": float(r.get("ltc_expenses", 0.0) or 0.0),
+            "medicareBaseExpenses": float(r.get("medicare_base_expenses", 0.0) or 0.0),
+            "inheritedRmdTotal": float(r.get("inherited_rmd_total", 0.0) or 0.0),
         }
         for r in project
     ],
@@ -402,6 +417,12 @@ _progressive_cash_flow = [
         "effectiveEquityPct": float(r.get("effective_equity_pct", 1.0) if r.get("effective_equity_pct") is not None else 1.0),
         "investmentGrowthByAccount": _prog_num_dict(r.get("investment_growth_by_account")),
         "accountBalances": _prog_num_dict(r.get("account_balances")),
+        "debtBalancesNominal": _prog_num_dict(r.get("debt_balances_nominal")),
+        "hecmLoanBalancesNominal": _prog_num_dict(r.get("hecm_loan_balances_nominal")),
+        "activeState": str(r.get("active_state") or ""),
+        "ltcExpenses": float(r.get("ltc_expenses", 0.0) or 0.0),
+        "medicareBaseExpenses": float(r.get("medicare_base_expenses", 0.0) or 0.0),
+        "inheritedRmdTotal": float(r.get("inherited_rmd_total", 0.0) or 0.0),
     }
     for r in _progressive_project
 ]
@@ -515,6 +536,85 @@ _full_json
       generatedAt: Date.now(),
     };
   },
+
+  async callRpc<T = unknown>(
+    method: EngineRpcMethod,
+    config: unknown,
+    params: unknown = {},
+  ): Promise<T> {
+    if (!pyodide) throw new Error("engine not bootstrapped; call bootstrap() first");
+    pyodide.globals.set("MANTISSA_CONFIG_JSON", JSON.stringify(config));
+    pyodide.globals.set("MANTISSA_RPC_METHOD", method);
+    pyodide.globals.set("MANTISSA_RPC_PARAMS_JSON", JSON.stringify(params ?? {}));
+
+    const rpcCode = `
+import json
+from retirement_planner import RetirementPlanner
+
+try:
+    _rpc_planner = RetirementPlanner.from_json(MANTISSA_CONFIG_JSON)
+    _rpc_method = str(MANTISSA_RPC_METHOD)
+    _rpc_params = json.loads(MANTISSA_RPC_PARAMS_JSON) if "MANTISSA_RPC_PARAMS_JSON" in globals() else {}
+    if not isinstance(_rpc_params, dict):
+        _rpc_params = {}
+
+    if _rpc_method == "optimize_roth_conversions":
+        from retirement_planner.roth_explorer import optimize_roth_conversions
+        _rpc_res = optimize_roth_conversions(_rpc_planner, **_rpc_params)
+    elif _rpc_method == "compute_spending_guardrails":
+        from retirement_planner.guardrails import compute_spending_guardrails
+        _rpc_res = compute_spending_guardrails(_rpc_planner, **_rpc_params)
+    elif _rpc_method == "run_market_risk_stress":
+        from retirement_planner.market_risk import run_market_risk_stress
+        _rpc_res = run_market_risk_stress(_rpc_planner, **_rpc_params)
+    elif _rpc_method == "solve_plan_goal":
+        from retirement_planner.solver_api import solve_plan_goal
+        _rpc_res = solve_plan_goal(_rpc_planner, **_rpc_params)
+    elif _rpc_method == "compare_ss_strategies":
+        from retirement_planner.ss_explorer import compare_ss_strategies
+        _rpc_res = compare_ss_strategies(_rpc_planner, **_rpc_params)
+    elif _rpc_method == "debt_payoff_compare":
+        from retirement_planner.debt_payoff import debt_payoff_compare
+        _debts = list(getattr(_rpc_planner.scenario, "debts", []) or [])
+        _debt_ids = _rpc_params.get("debt_ids")
+        if isinstance(_debt_ids, list):
+            _allowed = set(str(x) for x in _debt_ids)
+            _debts = [d for d in _debts if getattr(d, "id", None) in _allowed]
+        _mortgages = list(getattr(_rpc_planner.scenario, "mortgages", []) or [])
+        _rpc_res = debt_payoff_compare(
+            debts=_debts,
+            mortgages=_mortgages,
+            extra_monthly=float(_rpc_params.get("extra_monthly", 0.0) or 0.0),
+            include_mortgages=bool(_rpc_params.get("include_mortgages", False)),
+            start_year=(
+                _rpc_params.get("start_year")
+                if _rpc_params.get("start_year") is not None
+                else _rpc_planner.start_year
+            ),
+        )
+    elif _rpc_method == "analyze_holdings":
+        from retirement_planner.holdings import analyze_holdings
+        _holdings = _rpc_params.get("holdings") or []
+        _target_eq = _rpc_params.get("target_equity_pct")
+        _rpc_res = analyze_holdings(
+            holdings=_holdings,
+            accounts=list(getattr(_rpc_planner.scenario, "accounts", []) or []),
+            target_equity_pct=_target_eq,
+        )
+    else:
+        raise ValueError(f"Unknown RPC method: {_rpc_method}")
+    _rpc_json = json.dumps(_rpc_res)
+finally:
+    for _k in (
+        "_rpc_planner", "_rpc_method", "_rpc_params", "_rpc_res",
+        "_debts", "_debt_ids", "_allowed", "_mortgages", "_holdings", "_target_eq",
+    ):
+        globals().pop(_k, None)
+_rpc_json
+`;
+    const resultJson = (await pyodide.runPythonAsync(rpcCode)) as string;
+    return JSON.parse(resultJson) as T;
+  },
 };
 
 export interface McPrepareResult {
@@ -528,6 +628,7 @@ export interface McPrepareResult {
   shocks: number[][][] | null;
   historicalStartIndices: number[] | null;
   deathAges: number[] | null;
+  ltcEvents: LtcEventDraw[][] | null;
   cashFlow: RunResult["cashFlow"];
   warnings: Warning[];
   inputReadiness: RunResult["inputReadiness"];
@@ -545,6 +646,7 @@ export interface McChunkSpec {
   shocksChunk: number[][][] | null;
   historicalStartIndices: number[] | null;
   deathAges: number[] | null;
+  ltcEventsChunk: LtcEventDraw[][] | null;
 }
 
 export interface McAggregateSpec {
@@ -662,6 +764,12 @@ def _pool_format_cash_flow(planner, project):
             "effectiveEquityPct": float(r.get("effective_equity_pct", 1.0) if r.get("effective_equity_pct") is not None else 1.0),
             "investmentGrowthByAccount": _pool_num_dict(r.get("investment_growth_by_account")),
             "accountBalances": _pool_num_dict(r.get("account_balances")),
+            "debtBalancesNominal": _pool_num_dict(r.get("debt_balances_nominal")),
+            "hecmLoanBalancesNominal": _pool_num_dict(r.get("hecm_loan_balances_nominal")),
+            "activeState": str(r.get("active_state") or ""),
+            "ltcExpenses": float(r.get("ltc_expenses", 0.0) or 0.0),
+            "medicareBaseExpenses": float(r.get("medicare_base_expenses", 0.0) or 0.0),
+            "inheritedRmdTotal": float(r.get("inherited_rmd_total", 0.0) or 0.0),
         }
         for r in project
     ]
@@ -764,6 +872,7 @@ try:
         "shocks": _shocks_json,
         "historicalStartIndices": _prepared.get("historical_start_indices"),
         "deathAges": _prepared.get("death_ages"),
+        "ltcEvents": _prepared.get("ltc_events"),
         "cashFlow": _cash_flow,
         "warnings": _det_warnings,
         "inputReadiness": _planner.input_readiness,
@@ -788,6 +897,7 @@ ${PYTHON_SHARED_HELPERS}
 try:
     _planner = _pool_get_planner(MANTISSA_CONFIG_JSON)
     _spec = json.loads(MANTISSA_CHUNK_JSON)
+    _ltc_chunk = _spec.get("ltcEventsChunk")
     _chunk_results = MonteCarloEngine(_planner).run_chunk(
         int(_spec["count"]),
         scenario=str(_spec["scenario"]),
@@ -798,10 +908,11 @@ try:
         shocks_chunk=_spec.get("shocksChunk"),
         historical_start_indices=_spec.get("historicalStartIndices"),
         death_ages=_spec.get("deathAges"),
+        **({"ltc_events": _ltc_chunk} if _ltc_chunk is not None else {}),
     )
     _chunk_json = json.dumps(_chunk_results)
 finally:
-    for _k in ("_spec", "_chunk_results"):
+    for _k in ("_spec", "_ltc_chunk", "_chunk_results"):
         globals().pop(_k, None)
 _chunk_json
 `;

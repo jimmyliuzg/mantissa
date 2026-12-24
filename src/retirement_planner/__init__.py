@@ -29,11 +29,18 @@ Usage:
 __version__ = "0.2.0"
 
 from .models import (
-    Person, Account, IncomeStream, Expense, Mortgage,
+    Person, Account, IncomeStream, Expense, Mortgage, Debt, ReverseMortgage,
     Windfall, HousingEvent, RothConversion, EconomicAssumptions,
     RSUGrant, RefresherPolicy, Bonus, EquityComp,
     MonetaryConvention,
 )
+from .roth_explorer import optimize_roth_conversions
+from .guardrails import compute_spending_guardrails
+from .market_risk import run_market_risk_stress
+from .ss_explorer import compare_ss_strategies
+from .solver_api import solve_plan_goal
+from .debt_payoff import debt_payoff_compare
+from .holdings import parse_holdings_csv, analyze_holdings, sync_holdings_to_config
 from .engine import RetirementPlanner, EngineTaxEvaluator
 from .simulators import MonteCarloEngine, ScenarioComparator
 from .reports import (

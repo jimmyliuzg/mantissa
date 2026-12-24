@@ -37,15 +37,15 @@ def resolve_inputs(config):
         if account.get("cost_basis") is None and "unrealized_gain_fraction" in account:
             account["cost_basis"] = account["balance"] * (1 - account["unrealized_gain_fraction"])
             estimates.add(path + ".cost_basis")
-        if tax == "taxable" and kind not in {"cash", "checking", "savings", "money_market", "real_estate", "vehicle"}:
+        if tax == "taxable" and kind not in {"cash", "checking", "savings", "money_market", "real_estate", "vehicle", "business"}:
             record(path + ".cost_basis", account.get("cost_basis") is not None,
                    "Missing taxable basis uses opening value and can understate gains on sales.")
-        if tax == "roth":
+        if tax == "roth" and kind != "inherited_roth_ira":
             record(path + ".roth_contribution_basis", "roth_contribution_basis" in account,
                    "Missing Roth contribution principal is treated as zero for access.")
             record(path + ".roth_first_contribution_year", account.get("roth_first_contribution_year") is not None,
                    "Confirm the first Roth contribution year to assess the five-year clock.")
-        if tax != "taxable" or kind in {"real_estate", "vehicle"}:
+        if tax != "taxable" or kind in {"real_estate", "vehicle", "business"}:
             continue
         profile = account.get("investment_income_profile")
         if profile is not None:

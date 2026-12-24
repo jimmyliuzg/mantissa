@@ -163,6 +163,7 @@ def reverse_solve(
     max_value: float = 1_000_000,
     tolerance: float = 0.01,
     max_iterations: int = 50,
+    higher_is_better: bool = True,
 ) -> SolverResult:
     """Binary search for the lever value that achieves target success rate."""
     lo, hi = min_value, max_value
@@ -181,7 +182,7 @@ def reverse_solve(
             converged = True
             break
 
-        if rate < target_success_rate:
+        if (rate < target_success_rate) if higher_is_better else (rate > target_success_rate):
             lo = mid
         else:
             hi = mid
@@ -253,6 +254,7 @@ def solve_spending(
     target_success: float = 0.90,
     min_spending: float = 30_000,
     max_spending: float = 300_000,
+    higher_is_better: bool = True,
 ) -> SolverResult:
     """Find the maximum spending that achieves target success rate."""
 
@@ -266,4 +268,5 @@ def solve_spending(
         min_value=min_spending,
         max_value=max_spending,
         tolerance=0.02,
+        higher_is_better=higher_is_better,
     )
