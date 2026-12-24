@@ -829,40 +829,6 @@ footer {
   min-width: 0;
 }
 
-/* ---- Results tabs ---- */
-.results-tabs {
-  display: flex;
-  gap: var(--sp-4);
-  flex-wrap: wrap;
-  padding: var(--sp-4);
-  margin: 0 0 var(--sp-16);
-  background: var(--bg-subtle);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-}
-.results-tab {
-  flex: 1 1 auto;
-  padding: var(--sp-8) var(--sp-12);
-  border: 1px solid transparent;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--fg-muted);
-  font: inherit;
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease;
-}
-.results-tab:hover {
-  color: var(--fg);
-}
-.results-tab[aria-selected="true"] {
-  background: var(--bg-elev);
-  color: var(--accent);
-  border-color: var(--border);
-  box-shadow: var(--shadow-sm);
-}
-
 /* ---- Plan review preflight ---- */
 .config-review {
   max-width: 1080px;
@@ -1562,13 +1528,6 @@ a:focus-visible,
   font-size: 13px;
 }
 
-.viewer-tabs {
-  display: none;
-  border: 0;
-  padding: 0;
-  margin: 0;
-}
-
 /* ---- Responsive breakpoints ---- */
 @media (max-width: 900px) {
   .tiles,
@@ -1580,27 +1539,6 @@ a:focus-visible,
   }
   .kpi-row {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .viewer-tabs {
-    display: flex;
-    gap: var(--sp-8);
-    margin-top: var(--sp-16);
-  }
-  .viewer-tabs button {
-    flex: 1;
-    min-height: 44px;
-  }
-  .viewer-tabs button[aria-selected="true"],
-  .viewer-tabs button[aria-pressed="true"] {
-    border-color: var(--accent);
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-  .layout[data-mobile-panel="results"] > .drawer {
-    display: none;
-  }
-  .layout[data-mobile-panel="edit"] > .results {
-    display: none;
   }
   .drawer {
     position: static;

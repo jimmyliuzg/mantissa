@@ -8,31 +8,24 @@ interface LiveKpiStripProps {
   result: RunResult | null;
   state: EngineState;
   isCurrent: boolean;
-  macroScenario: MacroScenario;
+  macroScenario?: MacroScenario;
   baselineSummary?: ScenarioSummaryMetrics;
   activeIsBaseline: boolean;
-  canUndo?: boolean;
-  onUndo?: () => void;
   onJumpOverview: () => void;
+  onJumpCashFlow?: () => void;
+  onJumpTaxes?: () => void;
   onJumpScenarios: () => void;
 }
-
-const MACRO_BADGE: Record<MacroScenario, string> = {
-  optimistic: "Optimistic",
-  mean: "Average",
-  pessimistic: "Pessimistic",
-};
 
 export function LiveKpiStrip({
   result,
   state,
   isCurrent,
-  macroScenario,
   baselineSummary,
   activeIsBaseline,
-  canUndo = false,
-  onUndo,
   onJumpOverview,
+  onJumpCashFlow,
+  onJumpTaxes,
   onJumpScenarios,
 }: LiveKpiStripProps) {
   const mcPending = Boolean(result?.mcPending);
@@ -56,7 +49,7 @@ export function LiveKpiStrip({
       : state.kind === "loading"
         ? "Loading engine…"
         : mcPending
-          ? "Deterministic live · MC running…"
+          ? "Cash flow live · MC running…"
           : busy
             ? "Recalculating…"
             : isCurrent
@@ -82,14 +75,23 @@ export function LiveKpiStrip({
       : null;
 
   return (
-    <section class="live-kpi-strip" aria-label="Live plan metrics" aria-live="polite">
+    <section
+      class={`live-kpi-strip ${busy ? "live-kpi-strip--busy" : ""}`}
+      aria-label="Live plan metrics"
+      aria-live="polite"
+    >
+      {busy && (
+        <div class="live-kpi-strip__progress" aria-hidden="true">
+          <span />
+        </div>
+      )}
       <div class="live-kpi-strip__items">
         <button
           type="button"
           class="live-kpi-pill"
           data-tone={!result || mcPending ? "neutral" : successTone(adjusted ?? 0)}
           onClick={onJumpOverview}
-          title="Adjusted budget funded across Monte Carlo simulations"
+          title="Adjusted budget funded across Monte Carlo simulations — open Overview"
         >
           <span class="live-kpi-pill__label">Adjusted funded</span>
           <strong class="live-kpi-pill__value">
@@ -108,7 +110,7 @@ export function LiveKpiStrip({
           class="live-kpi-pill"
           data-tone={!result || mcPending || planned === null ? "neutral" : successTone(planned)}
           onClick={onJumpOverview}
-          title="Planned spending met without cuts"
+          title="Planned spending met without cuts — open Overview"
         >
           <span class="live-kpi-pill__label">Planned met</span>
           <strong class="live-kpi-pill__value">
@@ -121,8 +123,8 @@ export function LiveKpiStrip({
             type="button"
             class="live-kpi-pill"
             data-tone={mcPending || access === null ? "neutral" : successTone(access)}
-            onClick={onJumpOverview}
-            title="Runs with zero early-retirement account-access gaps"
+            onClick={onJumpCashFlow ?? onJumpOverview}
+            title="Runs with zero early-retirement account-access gaps — open Cash Flow & Liquidity Bridge"
           >
             <span class="live-kpi-pill__label">Account access</span>
             <strong class="live-kpi-pill__value">
@@ -139,7 +141,7 @@ export function LiveKpiStrip({
           title={
             mcPending
               ? "Deterministic final net worth (Monte Carlo median calculating)"
-              : "Median final net worth"
+              : "Median final net worth — open Overview"
           }
         >
           <span class="live-kpi-pill__label">
@@ -160,11 +162,11 @@ export function LiveKpiStrip({
           type="button"
           class="live-kpi-pill"
           data-tone="neutral"
-          onClick={onJumpOverview}
+          onClick={onJumpTaxes ?? onJumpOverview}
           title={
             mcPending
               ? "Deterministic cumulative taxes (Monte Carlo median calculating)"
-              : "Median lifetime taxes"
+              : "Median lifetime taxes — open Taxes & Ledger"
           }
         >
           <span class="live-kpi-pill__label">{mcPending ? "Taxes (det.)" : "Lifetime taxes"}</span>
@@ -175,22 +177,9 @@ export function LiveKpiStrip({
       </div>
 
       <div class="live-kpi-strip__meta">
-        {macroScenario !== "mean" && (
-          <span class="pill pill--accent">{MACRO_BADGE[macroScenario]}</span>
-        )}
         <span class="live-status-dot" data-tone={statusTone}>
           {statusText}
         </span>
-        {canUndo && onUndo && (
-          <button
-            type="button"
-            class="btn btn--sm btn--ghost"
-            onClick={onUndo}
-            title="Undo most recent edit"
-          >
-            ↩ Undo
-          </button>
-        )}
         <button type="button" class="btn btn--sm btn--ghost" onClick={onJumpScenarios}>
           Compare
         </button>

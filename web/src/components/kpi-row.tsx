@@ -163,9 +163,14 @@ export function KpiRow({
   if (compactOverview && outcomes) {
     const overviewCards: KpiItem[] = [
       {
-        label: "Planned spending met without cuts",
-        value: mcPending ? pendingValue : fmtPct(outcomes.planned_spending_met_rate),
-        tone: mcPending ? "neutral" : successTone(outcomes.planned_spending_met_rate),
+        label: "P10 final net worth",
+        value: mcPending ? pendingValue : fmtMoney(kpis.p10FinalNetWorth),
+        tone: "neutral",
+      },
+      {
+        label: "P90 final net worth",
+        value: mcPending ? pendingValue : fmtMoney(kpis.p90FinalNetWorth),
+        tone: mcPending ? "neutral" : "good",
       },
       {
         label: "After-estate legacy target met",
@@ -180,16 +185,17 @@ export function KpiRow({
             ? successTone(outcomes.legacy_target_met_rate)
             : "neutral",
       },
-      {
-        label: "P10 final net worth",
-        value: mcPending ? pendingValue : fmtMoney(kpis.p10FinalNetWorth),
-        tone: "neutral",
-      },
-      {
-        label: "P90 final net worth",
-        value: mcPending ? pendingValue : fmtMoney(kpis.p90FinalNetWorth),
-        tone: mcPending ? "neutral" : "good",
-      },
+      kpis.spendingCutFrequency !== undefined
+        ? {
+            label: "Runs needing spending cuts",
+            value: mcPending ? pendingValue : fmtPct(kpis.spendingCutFrequency),
+            tone: mcPending ? "neutral" : kpis.spendingCutFrequency > 0.25 ? "warn" : "neutral",
+          }
+        : {
+            label: "Out-of-savings rate (legacy)",
+            value: mcPending ? pendingValue : fmtPct(kpis.outOfSavingsRate),
+            tone: mcPending ? "neutral" : kpis.outOfSavingsRate > 0.1 ? "bad" : "neutral",
+          },
     ];
     return (
       <>

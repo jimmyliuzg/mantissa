@@ -114,18 +114,38 @@ const STRATEGY_LABELS: Record<RothStrategy, string> = {
   fixed: "Fixed annual conversion",
 };
 
+export interface RothExplorerCache {
+  strategy: RothStrategy;
+  startYear: number;
+  endYear: number;
+  fixedAmount: number;
+  maxAnnualCap: number;
+  evalSims: number;
+  comparison: {
+    noConv: RunResult;
+    withConv: RunResult;
+    candidateConfig: unknown;
+  } | null;
+}
+
 export function RothConversionExplorer({
   store,
   rows,
   method,
   seed,
   current = true,
+  cache,
+  onSaveAsScenario,
+  canSaveScenario = false,
 }: {
   store: PlanStore;
   rows: CashFlowRow[];
   method: McMethod;
   seed: number;
   current?: boolean;
+  cache?: { current: RothExplorerCache | null };
+  onSaveAsScenario?: (config: unknown, suggestedName: string) => void;
+  canSaveScenario?: boolean;
 }) {
   const config = store.config.value;
   const accounts = items(config, "accounts");
@@ -146,21 +166,21 @@ export function RothConversionExplorer({
   const rmdRow = rows.find((r) => r.primaryAge >= 73);
   const defaultEnd = Math.max(defaultStart, rmdRow ? rmdRow.year - 1 : defaultStart + 7);
 
-  const [strategy, setStrategy] = useState<RothStrategy>("fill_22");
-  const [startYear, setStartYear] = useState(defaultStart);
-  const [endYear, setEndYear] = useState(defaultEnd);
-  const [fixedAmount, setFixedAmount] = useState(50_000);
-  const [maxAnnualCap, setMaxAnnualCap] = useState(150_000);
+  const [strategy, setStrategy] = useState<RothStrategy>(cache?.current?.strategy ?? "fill_22");
+  const [startYear, setStartYear] = useState(cache?.current?.startYear ?? defaultStart);
+  const [endYear, setEndYear] = useState(cache?.current?.endYear ?? defaultEnd);
+  const [fixedAmount, setFixedAmount] = useState(cache?.current?.fixedAmount ?? 50_000);
+  const [maxAnnualCap, setMaxAnnualCap] = useState(cache?.current?.maxAnnualCap ?? 150_000);
   const [sourceId, setSourceId] = useState(String(preTaxAccounts[0]?.id ?? ""));
   const [targetId, setTargetId] = useState(String(rothAccounts[0]?.id ?? ""));
-  const [evalSims, setEvalSims] = useState(250);
+  const [evalSims, setEvalSims] = useState(cache?.current?.evalSims ?? 250);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState("");
   const [comparison, setComparison] = useState<{
     noConv: RunResult;
     withConv: RunResult;
     candidateConfig: unknown;
-  } | null>(null);
+  } | null>(cache?.current?.comparison ?? null);
 
   const inflationRate = Number(getPath(config, "economic.inflation") ?? 0.025);
 
@@ -212,7 +232,19 @@ export function RothConversionExplorer({
         engine.run(noConvConfig, opts),
         engine.run(withConvConfig, opts),
       ]);
-      setComparison({ noConv, withConv, candidateConfig: withConvConfig });
+      const nextComp = { noConv, withConv, candidateConfig: withConvConfig };
+      setComparison(nextComp);
+      if (cache) {
+        cache.current = {
+          strategy,
+          startYear,
+          endYear,
+          fixedAmount,
+          maxAnnualCap,
+          evalSims,
+          comparison: nextComp,
+        };
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -433,7 +465,7 @@ export function RothConversionExplorer({
               </tbody>
             </table>
           </div>
-          <div style={{ marginTop: "10px" }}>
+          <div class="plan-toolbar__group" style={{ marginTop: "10px" }}>
             <button
               type="button"
               class="btn btn--sm btn--primary"
@@ -441,6 +473,23 @@ export function RothConversionExplorer({
             >
               Apply Roth schedule to plan
             </button>
+            {onSaveAsScenario && (
+              <button
+                type="button"
+                class="btn btn--sm"
+                disabled={!canSaveScenario}
+                title={
+                  canSaveScenario
+                    ? "Save this Roth conversion ladder as a new scenario"
+                    : "Maximum scenarios reached"
+                }
+                onClick={() =>
+                  onSaveAsScenario(comparison.candidateConfig, `Roth: ${STRATEGY_LABELS[strategy]}`)
+                }
+              >
+                Save as scenario
+              </button>
+            )}
           </div>
         </div>
       )}

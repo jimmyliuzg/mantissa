@@ -1,4 +1,4 @@
-import type { MacroScenario, McMethod } from "@engine";
+import type { McMethod } from "@engine";
 import { useEffect, useState } from "preact/hooks";
 import { getPath, setPath } from "../lib/config-edit";
 import { validateConfig } from "../lib/config-validation";
@@ -14,9 +14,73 @@ import {
   removeListItem,
   setSavingsOrder,
 } from "../lib/guided-editor";
+import { US_STATES, stateTaxNotice } from "../lib/state-tax";
 import type { PlanStore } from "../state/plan-store";
-import { Field } from "./config-drawer";
+import { ConfirmButton } from "./confirm-button";
+import { Field } from "./plan-field";
 import { RuleControls } from "./rule-controls";
+
+function FrequencyAmountField({
+  store,
+  path,
+  defaultPeriod = "monthly",
+}: {
+  store: PlanStore;
+  path: string;
+  defaultPeriod?: "monthly" | "annual";
+}) {
+  const [period, setPeriod] = useState<"monthly" | "annual">(defaultPeriod);
+  const monthly = Number(getPath(store.config.value, path) ?? 0);
+  const shown = period === "annual" ? monthly * 12 : monthly;
+  const id = configFieldId(path);
+  const commit = (raw: string) => {
+    const val = Number(raw);
+    if (Number.isFinite(val) && val >= 0) {
+      store.setConfigField(path, period === "annual" ? val / 12 : val);
+    }
+  };
+  return (
+    <div class="editor-field">
+      <div class="field-label-row">
+        <label class="field-label-text" htmlFor={id}>
+          {period === "annual" ? "Annual amount ($)" : "Monthly amount ($)"}
+        </label>
+        <fieldset class="segmented segmented--xs" aria-label="Amount frequency">
+          <button
+            type="button"
+            class={`segmented__btn ${period === "monthly" ? "segmented__btn--active" : ""}`}
+            aria-pressed={period === "monthly"}
+            onClick={() => setPeriod("monthly")}
+          >
+            /mo
+          </button>
+          <button
+            type="button"
+            class={`segmented__btn ${period === "annual" ? "segmented__btn--active" : ""}`}
+            aria-pressed={period === "annual"}
+            onClick={() => setPeriod("annual")}
+          >
+            /yr
+          </button>
+        </fieldset>
+      </div>
+      <input
+        id={id}
+        type="number"
+        min={0}
+        step="any"
+        value={Number(shown.toFixed(2))}
+        onChange={(e) => commit(e.currentTarget.value)}
+        onBlur={(e) => commit(e.currentTarget.value)}
+      />
+      <p class="muted small mono field-preview">
+        {period === "annual"
+          ? `${fmtMoney(monthly)}/mo · ${fmtMoney(monthly * 12)}/yr`
+          : `${fmtMoney(monthly * 12)}/yr`}
+      </p>
+    </div>
+  );
+}
 
 const ACCOUNT_TYPES = [
   "checking",
@@ -202,8 +266,11 @@ export function PlanSummaryEditor({ store }: { store: PlanStore }) {
             store={store}
             field={{
               path: "state",
-              label: "State (2-letter)",
-              hint: "Full model for CA, 0% for no-tax states (with WA LTCG), and simplified schedules for 24 major states + DC.",
+              label: "State of residence",
+              kind: "select",
+              options: US_STATES.map((s) => ({ value: s.code, label: `${s.name} (${s.code})` })),
+              fallback: "CA",
+              hint: "Full model for CA, 0% for no-tax states (with WA LTCG), and simplified schedules for 25 other major states + DC.",
             }}
           />
           <Field
@@ -231,6 +298,12 @@ export function PlanSummaryEditor({ store }: { store: PlanStore }) {
             />
           )}
         </div>
+        {typeof getPath(config, "state") === "string" &&
+          stateTaxNotice(String(getPath(config, "state"))) && (
+            <output class="coverage-notice" style={{ marginTop: "10px" }}>
+              {stateTaxNotice(String(getPath(config, "state")))}
+            </output>
+          )}
       </section>
 
       <section class="panel">
@@ -278,10 +351,10 @@ export function PlanSummaryEditor({ store }: { store: PlanStore }) {
               + Add spouse / partner
             </button>
           ) : (
-            <button
-              type="button"
-              class="btn btn--sm btn--danger"
-              onClick={() => {
+            <ConfirmButton
+              label="Remove spouse"
+              confirmLabel="Confirm remove spouse"
+              onConfirm={() => {
                 let next = setPath(config, "spouse", null);
                 const accts = items(next, "accounts").map((a) =>
                   a.owner === "spouse" ? { ...a, owner: "primary" } : a,
@@ -296,9 +369,7 @@ export function PlanSummaryEditor({ store }: { store: PlanStore }) {
                 }
                 store.replaceConfig(next);
               }}
-            >
-              Remove spouse
-            </button>
+            />
           )}
         </div>
 
@@ -462,8 +533,24 @@ export function PlanAccountsEditor({ store }: { store: PlanStore }) {
   const accounts = items(config, "accounts");
   const order = effectiveSavingsOrder(config);
   const [error, setError] = useState("");
+  const [openIds, setOpenIds] = useState<Record<string, boolean>>(() => {
+    const initial: Record<string, boolean> = {};
+    if (accounts.length <= 2) {
+      for (const a of accounts) initial[String(a.id)] = true;
+    }
+    return initial;
+  });
 
   const totalBalance = accounts.reduce((sum, a) => sum + Number(a.balance ?? 0), 0);
+  const allExpanded = accounts.length > 0 && accounts.every((a) => Boolean(openIds[String(a.id)]));
+  const toggleAllAccounts = () => {
+    const next: Record<string, boolean> = {};
+    if (!allExpanded) {
+      for (const a of accounts) next[String(a.id)] = true;
+    }
+    setOpenIds(next);
+  };
+  const ownerMap = new Map(ownerOptionsFor(config).map((o) => [o.value, o.label]));
   const eligibleSurplus = accounts.filter(
     (account) =>
       account.liquid !== false &&
@@ -489,29 +576,38 @@ export function PlanAccountsEditor({ store }: { store: PlanStore }) {
               </span>
             </h2>
             <p class="muted small">
-              Configure opening balances, tax buckets, employer matching, equity overrides, fees,
-              and tax basis.
+              Click any account row to edit balances, tax buckets, employer matching, fees, and cost
+              basis.
             </p>
           </div>
-          <button
-            type="button"
-            class="btn btn--primary btn--sm"
-            onClick={() =>
-              store.setConfigField("accounts", [
-                ...accounts,
-                {
-                  id: nextItemId(accounts, "account"),
-                  name: "New account",
-                  type: "brokerage",
-                  tax_treatment: "taxable",
-                  owner: "primary",
-                  balance: 0,
-                },
-              ])
-            }
-          >
-            + Add account
-          </button>
+          <div class="plan-toolbar__group">
+            {accounts.length > 1 && (
+              <button type="button" class="btn btn--sm btn--ghost" onClick={toggleAllAccounts}>
+                {allExpanded ? "Collapse all" : "Expand all"}
+              </button>
+            )}
+            <button
+              type="button"
+              class="btn btn--primary btn--sm"
+              onClick={() => {
+                const newId = nextItemId(accounts, "account");
+                setOpenIds((prev) => ({ ...prev, [newId]: true }));
+                store.setConfigField("accounts", [
+                  ...accounts,
+                  {
+                    id: newId,
+                    name: "New account",
+                    type: "brokerage",
+                    tax_treatment: "taxable",
+                    owner: "primary",
+                    balance: 0,
+                  },
+                ]);
+              }}
+            >
+              + Add account
+            </button>
+          </div>
         </div>
 
         {getPath(config, "input_metadata.account_breakdown") === "missing" && (
@@ -537,292 +633,322 @@ export function PlanAccountsEditor({ store }: { store: PlanStore }) {
           </p>
         )}
 
-        <div class="editor-cards-grid">
+        <div class="editor-items-list">
           {accounts.map((account, index) => {
             const prefix = `accounts.${index}`;
+            const id = String(account.id);
             const type = String(account.type ?? "other");
             const tax = String(account.tax_treatment ?? accountTax(type));
             const cash = ["checking", "savings"].includes(type);
             const isWorkplace = ["401k", "trad_401k", "roth_401k"].includes(type);
             const taxBadge = TAX_BADGE_LABELS[tax] ?? { label: tax, cls: "" };
+            const ownerLabel = ownerMap.get(String(account.owner ?? "primary")) ?? "You";
             return (
-              <fieldset key={String(account.id)} class="editor-card">
-                <legend>
-                  <span>{String(account.name ?? `Account ${index + 1}`)}</span>
-                  <span class="mono">{fmtMoney(Number(account.balance ?? 0))}</span>
-                  <span class={`pill ${taxBadge.cls}`}>{taxBadge.label}</span>
-                </legend>
-                <Field store={store} field={{ path: `${prefix}.name`, label: "Account name" }} />
-                <label class="row" htmlFor={configFieldId(`${prefix}.type`)}>
-                  <span>Account type</span>
-                  <select
-                    id={configFieldId(`${prefix}.type`)}
-                    value={type}
-                    onChange={(event) => {
-                      const selected = event.currentTarget.value;
-                      const newTax = accountTax(selected);
-                      let next = setPath(config, `${prefix}.type`, selected);
-                      next = setPath(next, `${prefix}.tax_treatment`, newTax);
-                      if (account.owner === "joint" && newTax !== "taxable")
-                        next = setPath(next, `${prefix}.owner`, "primary");
-                      if (["checking", "savings"].includes(selected))
-                        next = setPath(next, `${prefix}.asset_class`, "cash");
-                      else if (cash && account.asset_class === "cash")
-                        next = setPath(next, `${prefix}.asset_class`, null);
-                      if (!["401k", "trad_401k", "roth_401k"].includes(selected)) {
-                        next = setPath(next, `${prefix}.employer_match`, 0);
-                        next = setPath(next, `${prefix}.employer_match_limit`, 0);
-                      }
-                      if (selected !== "roth_ira") {
-                        next = setPath(next, `${prefix}.roth_contribution_basis`, 0);
-                        next = setPath(next, `${prefix}.roth_conversion_basis`, []);
-                      }
-                      if (
-                        getPath(next, "surplus_account_id") === account.id &&
-                        (newTax !== "taxable" ||
-                          ["hsa", "529", "real_estate", "vehicle"].includes(selected))
-                      ) {
-                        next = JSON.parse(
-                          JSON.stringify(setPath(next, "surplus_account_id", undefined)),
-                        );
-                      }
-                      store.replaceConfig(next);
-                    }}
-                  >
-                    {[...new Set([...ACCOUNT_TYPES, type])].map((value) => (
-                      <option value={value} key={value}>
-                        {ACCOUNT_TYPE_LABELS[value] ?? value.replaceAll("_", " ")}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <Field
-                  store={store}
-                  field={{
-                    path: `${prefix}.tax_treatment`,
-                    label: "Tax treatment",
-                    kind: "select",
-                    options:
-                      accountTax(type) === "taxable"
-                        ? TAX_OPTIONS
-                        : type === "401k"
-                          ? TAX_OPTIONS.filter((o) => ["pre_tax", "roth"].includes(o.value))
-                          : TAX_OPTIONS.filter((o) => o.value === accountTax(type)),
-                    fallback: accountTax(type),
-                  }}
-                />
-                <Field
-                  store={store}
-                  field={{
-                    path: `${prefix}.owner`,
-                    label: "Owner",
-                    kind: "select",
-                    options: ownerOptionsFor(config),
-                    fallback: "primary",
-                  }}
-                />
-                <Field
-                  store={store}
-                  field={{
-                    path: `${prefix}.balance`,
-                    label: "Balance ($)",
-                    kind: "number",
-                    min: 0,
-                  }}
-                />
-                {tax === "taxable" && !cash && !["real_estate", "vehicle"].includes(type) && (
-                  <Field
-                    store={store}
-                    field={{
-                      path: `${prefix}.cost_basis`,
-                      label: "Taxable cost basis ($)",
-                      kind: "number",
-                      min: 0,
-                      optional: true,
-                    }}
-                  />
-                )}
-                {tax === "roth" && (
-                  <>
-                    {type === "roth_ira" && (
+              <details
+                key={id}
+                class="editor-item"
+                open={Boolean(openIds[id])}
+                onToggle={(e) => {
+                  const isOpen = e.currentTarget.open;
+                  setOpenIds((prev) => (prev[id] === isOpen ? prev : { ...prev, [id]: isOpen }));
+                }}
+              >
+                <summary class="editor-item__summary">
+                  <span class="editor-item__title-group">
+                    <strong class="editor-item__name">
+                      {String(account.name ?? `Account ${index + 1}`)}
+                    </strong>
+                    <span class={`pill ${taxBadge.cls}`}>{taxBadge.label}</span>
+                    <span class="muted small">
+                      {ACCOUNT_TYPE_LABELS[type] ?? type} · {ownerLabel}
+                    </span>
+                  </span>
+                  <span class="editor-item__value mono">
+                    {fmtMoney(Number(account.balance ?? 0))}
+                  </span>
+                </summary>
+                <div class="editor-item__body">
+                  <div class="editor-grid">
+                    <Field
+                      store={store}
+                      field={{ path: `${prefix}.name`, label: "Account name" }}
+                    />
+                    <label class="row" htmlFor={configFieldId(`${prefix}.type`)}>
+                      <span>Account type</span>
+                      <select
+                        id={configFieldId(`${prefix}.type`)}
+                        value={type}
+                        onChange={(event) => {
+                          const selected = event.currentTarget.value;
+                          const newTax = accountTax(selected);
+                          let next = setPath(config, `${prefix}.type`, selected);
+                          next = setPath(next, `${prefix}.tax_treatment`, newTax);
+                          if (account.owner === "joint" && newTax !== "taxable")
+                            next = setPath(next, `${prefix}.owner`, "primary");
+                          if (["checking", "savings"].includes(selected))
+                            next = setPath(next, `${prefix}.asset_class`, "cash");
+                          else if (cash && account.asset_class === "cash")
+                            next = setPath(next, `${prefix}.asset_class`, null);
+                          if (!["401k", "trad_401k", "roth_401k"].includes(selected)) {
+                            next = setPath(next, `${prefix}.employer_match`, 0);
+                            next = setPath(next, `${prefix}.employer_match_limit`, 0);
+                          }
+                          if (selected !== "roth_ira") {
+                            next = setPath(next, `${prefix}.roth_contribution_basis`, 0);
+                            next = setPath(next, `${prefix}.roth_conversion_basis`, []);
+                          }
+                          if (
+                            getPath(next, "surplus_account_id") === account.id &&
+                            (newTax !== "taxable" ||
+                              ["hsa", "529", "real_estate", "vehicle"].includes(selected))
+                          ) {
+                            next = JSON.parse(
+                              JSON.stringify(setPath(next, "surplus_account_id", undefined)),
+                            );
+                          }
+                          store.replaceConfig(next);
+                        }}
+                      >
+                        {[...new Set([...ACCOUNT_TYPES, type])].map((value) => (
+                          <option value={value} key={value}>
+                            {ACCOUNT_TYPE_LABELS[value] ?? value.replaceAll("_", " ")}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <Field
+                      store={store}
+                      field={{
+                        path: `${prefix}.tax_treatment`,
+                        label: "Tax treatment",
+                        kind: "select",
+                        options:
+                          accountTax(type) === "taxable"
+                            ? TAX_OPTIONS
+                            : type === "401k"
+                              ? TAX_OPTIONS.filter((o) => ["pre_tax", "roth"].includes(o.value))
+                              : TAX_OPTIONS.filter((o) => o.value === accountTax(type)),
+                        fallback: accountTax(type),
+                      }}
+                    />
+                    <Field
+                      store={store}
+                      field={{
+                        path: `${prefix}.owner`,
+                        label: "Owner",
+                        kind: "select",
+                        options: ownerOptionsFor(config),
+                        fallback: "primary",
+                      }}
+                    />
+                    <Field
+                      store={store}
+                      field={{
+                        path: `${prefix}.balance`,
+                        label: "Balance ($)",
+                        kind: "number",
+                        min: 0,
+                      }}
+                    />
+                    {tax === "taxable" && !cash && !["real_estate", "vehicle"].includes(type) && (
                       <Field
                         store={store}
                         field={{
-                          path: `${prefix}.roth_contribution_basis`,
-                          label: "Roth regular contributions ($)",
+                          path: `${prefix}.cost_basis`,
+                          label: "Taxable cost basis ($)",
                           kind: "number",
                           min: 0,
-                          fallback: 0,
                           optional: true,
                         }}
                       />
                     )}
-                    <Field
-                      store={store}
-                      field={{
-                        path: `${prefix}.roth_first_contribution_year`,
-                        label: "First Roth contribution year",
-                        kind: "number",
-                        min: 1900,
-                        max: openingYearOf(config),
-                        step: 1,
-                        optional: true,
+                    {tax === "roth" && (
+                      <>
+                        {type === "roth_ira" && (
+                          <Field
+                            store={store}
+                            field={{
+                              path: `${prefix}.roth_contribution_basis`,
+                              label: "Roth regular contributions ($)",
+                              kind: "number",
+                              min: 0,
+                              fallback: 0,
+                              optional: true,
+                            }}
+                          />
+                        )}
+                        <Field
+                          store={store}
+                          field={{
+                            path: `${prefix}.roth_first_contribution_year`,
+                            label: "First Roth contribution year",
+                            kind: "number",
+                            min: 1900,
+                            max: openingYearOf(config),
+                            step: 1,
+                            optional: true,
+                          }}
+                        />
+                      </>
+                    )}
+                  </div>
+                  <details class="nested-details">
+                    <summary>Allocation, matching, fees &amp; yields</summary>
+                    <div class="editor-grid" style={{ marginTop: "8px" }}>
+                      {isWorkplace && (
+                        <>
+                          <Field
+                            store={store}
+                            field={{
+                              path: `${prefix}.employer_match`,
+                              label: "Employer match rate (%)",
+                              kind: "percent",
+                              min: 0,
+                              max: 200,
+                              fallback: 0,
+                              optional: true,
+                              hint: "Match fraction on employee contribution up to limit (e.g., 50% or 100%).",
+                            }}
+                          />
+                          <Field
+                            store={store}
+                            field={{
+                              path: `${prefix}.employer_match_limit`,
+                              label: "Matched employee contribution cap ($)",
+                              kind: "number",
+                              min: 0,
+                              fallback: 0,
+                              optional: true,
+                            }}
+                          />
+                        </>
+                      )}
+                      <Field
+                        store={store}
+                        field={{
+                          path: `${prefix}.equity_pct`,
+                          label: "Equity allocation override (%)",
+                          kind: "percent",
+                          min: 0,
+                          max: 100,
+                          optional: true,
+                          hint: "Leave blank to follow the portfolio glidepath.",
+                        }}
+                      />
+                      <Field
+                        store={store}
+                        field={{
+                          path: `${prefix}.liquid`,
+                          label: "Liquid / available for withdrawals",
+                          kind: "checkbox",
+                          fallback: true,
+                        }}
+                      />
+                      <Field
+                        store={store}
+                        field={{
+                          path: `${prefix}.growth_rate`,
+                          label: "Real return override (%)",
+                          kind: "percent",
+                          optional: true,
+                        }}
+                      />
+                      <Field
+                        store={store}
+                        field={{
+                          path: `${prefix}.expense_ratio`,
+                          label: "Annual fees (%)",
+                          kind: "percent",
+                          min: 0,
+                          max: 10,
+                          fallback: 0,
+                          optional: true,
+                        }}
+                      />
+                      <Field
+                        store={store}
+                        field={{
+                          path: `${prefix}.contribution_end_date`,
+                          label: "Stop contributions on",
+                          kind: "date",
+                          optional: true,
+                        }}
+                      />
+                      {tax === "taxable" && (
+                        <>
+                          <Field
+                            store={store}
+                            field={{
+                              path: `${prefix}.investment_income_profile`,
+                              label: "Investment income profile",
+                              kind: "select",
+                              optional: true,
+                              fallback: "",
+                              options: [
+                                { value: "", label: "Custom yields / no profile" },
+                                { value: "none", label: "No distributions" },
+                                { value: "stock_index", label: "Stock index (illustrative)" },
+                                { value: "balanced", label: "Balanced (illustrative)" },
+                                { value: "income", label: "Income (illustrative)" },
+                                { value: "cash", label: "Cash (illustrative)" },
+                              ],
+                            }}
+                          />
+                          <Field
+                            store={store}
+                            field={{
+                              path: `${prefix}.dividend_yield`,
+                              label: "Dividend yield (%)",
+                              kind: "percent",
+                              min: 0,
+                              max: 100,
+                              optional: true,
+                            }}
+                          />
+                          <Field
+                            store={store}
+                            field={{
+                              path: `${prefix}.interest_yield`,
+                              label: "Interest yield (%)",
+                              kind: "percent",
+                              min: 0,
+                              max: 100,
+                              optional: true,
+                            }}
+                          />
+                          <Field
+                            store={store}
+                            field={{
+                              path: `${prefix}.qualified_dividend_share`,
+                              label: "Qualified dividend share (%)",
+                              kind: "percent",
+                              min: 0,
+                              max: 100,
+                              optional: true,
+                            }}
+                          />
+                        </>
+                      )}
+                    </div>
+                  </details>
+                  <div class="editor-item__footer">
+                    <button
+                      type="button"
+                      class="btn btn--sm btn--danger"
+                      onClick={() => {
+                        try {
+                          store.replaceConfig(removeAccount(config, String(account.id)));
+                          setError("");
+                        } catch (caught) {
+                          setError(caught instanceof Error ? caught.message : String(caught));
+                        }
                       }}
-                    />
-                  </>
-                )}
-                <details class="nested-details">
-                  <summary>Allocation, matching, fees &amp; yields</summary>
-                  {isWorkplace && (
-                    <>
-                      <Field
-                        store={store}
-                        field={{
-                          path: `${prefix}.employer_match`,
-                          label: "Employer match rate (%)",
-                          kind: "percent",
-                          min: 0,
-                          max: 200,
-                          fallback: 0,
-                          optional: true,
-                          hint: "Match fraction on employee contribution up to limit (e.g., 50% or 100%).",
-                        }}
-                      />
-                      <Field
-                        store={store}
-                        field={{
-                          path: `${prefix}.employer_match_limit`,
-                          label: "Matched employee contribution cap ($)",
-                          kind: "number",
-                          min: 0,
-                          fallback: 0,
-                          optional: true,
-                        }}
-                      />
-                    </>
-                  )}
-                  <Field
-                    store={store}
-                    field={{
-                      path: `${prefix}.equity_pct`,
-                      label: "Equity allocation override (%)",
-                      kind: "percent",
-                      min: 0,
-                      max: 100,
-                      optional: true,
-                      hint: "Leave blank to follow the portfolio glidepath.",
-                    }}
-                  />
-                  <Field
-                    store={store}
-                    field={{
-                      path: `${prefix}.liquid`,
-                      label: "Liquid / available for withdrawals",
-                      kind: "checkbox",
-                      fallback: true,
-                    }}
-                  />
-                  <Field
-                    store={store}
-                    field={{
-                      path: `${prefix}.growth_rate`,
-                      label: "Real return override (%)",
-                      kind: "percent",
-                      optional: true,
-                    }}
-                  />
-                  <Field
-                    store={store}
-                    field={{
-                      path: `${prefix}.expense_ratio`,
-                      label: "Annual fees (%)",
-                      kind: "percent",
-                      min: 0,
-                      max: 10,
-                      fallback: 0,
-                      optional: true,
-                    }}
-                  />
-                  <Field
-                    store={store}
-                    field={{
-                      path: `${prefix}.contribution_end_date`,
-                      label: "Stop contributions on",
-                      kind: "date",
-                      optional: true,
-                    }}
-                  />
-                  {tax === "taxable" && (
-                    <>
-                      <Field
-                        store={store}
-                        field={{
-                          path: `${prefix}.investment_income_profile`,
-                          label: "Investment income profile",
-                          kind: "select",
-                          optional: true,
-                          fallback: "",
-                          options: [
-                            { value: "", label: "Custom yields / no profile" },
-                            { value: "none", label: "No distributions" },
-                            { value: "stock_index", label: "Stock index (illustrative)" },
-                            { value: "balanced", label: "Balanced (illustrative)" },
-                            { value: "income", label: "Income (illustrative)" },
-                            { value: "cash", label: "Cash (illustrative)" },
-                          ],
-                        }}
-                      />
-                      <Field
-                        store={store}
-                        field={{
-                          path: `${prefix}.dividend_yield`,
-                          label: "Dividend yield (%)",
-                          kind: "percent",
-                          min: 0,
-                          max: 100,
-                          optional: true,
-                        }}
-                      />
-                      <Field
-                        store={store}
-                        field={{
-                          path: `${prefix}.interest_yield`,
-                          label: "Interest yield (%)",
-                          kind: "percent",
-                          min: 0,
-                          max: 100,
-                          optional: true,
-                        }}
-                      />
-                      <Field
-                        store={store}
-                        field={{
-                          path: `${prefix}.qualified_dividend_share`,
-                          label: "Qualified dividend share (%)",
-                          kind: "percent",
-                          min: 0,
-                          max: 100,
-                          optional: true,
-                        }}
-                      />
-                    </>
-                  )}
-                </details>
-                <button
-                  type="button"
-                  class="btn btn--sm btn--danger"
-                  onClick={() => {
-                    try {
-                      store.replaceConfig(removeAccount(config, String(account.id)));
-                      setError("");
-                    } catch (caught) {
-                      setError(caught instanceof Error ? caught.message : String(caught));
-                    }
-                  }}
-                >
-                  Remove account
-                </button>
-              </fieldset>
+                    >
+                      Remove account
+                    </button>
+                  </div>
+                </div>
+              </details>
             );
           })}
         </div>
@@ -963,12 +1089,32 @@ export function PlanIncomeEditor({ store }: { store: PlanStore }) {
   const streams = items(config, "income_streams");
   const windfalls = items(config, "windfalls");
   const accounts = items(config, "accounts");
+  const hasSpouse = getPath(config, "spouse") != null;
   const taxableAccounts = accounts.filter(
     (a) =>
       effectiveAccountTax(a) === "taxable" &&
       !["real_estate", "vehicle", "hsa", "529"].includes(String(a.type)),
   );
   const startYear = startYearOf(config);
+  const ownerMap = new Map(ownerOptionsFor(config).map((o) => [o.value, o.label]));
+  const [openStreamIds, setOpenStreamIds] = useState<Record<string, boolean>>(() => {
+    const initial: Record<string, boolean> = {};
+    if (streams.length <= 2) {
+      for (const s of streams) initial[String(s.id ?? "")] = true;
+    }
+    return initial;
+  });
+  const allStreamsOpen =
+    streams.length > 0 && streams.every((s, idx) => Boolean(openStreamIds[String(s.id ?? idx)]));
+  const toggleAllStreams = () => {
+    const next: Record<string, boolean> = {};
+    if (!allStreamsOpen) {
+      streams.forEach((s, idx) => {
+        next[String(s.id ?? idx)] = true;
+      });
+    }
+    setOpenStreamIds(next);
+  };
 
   return (
     <div class="plan-page">
@@ -979,110 +1125,222 @@ export function PlanIncomeEditor({ store }: { store: PlanStore }) {
               Income streams <span class="muted small">({streams.length})</span>
             </h2>
             <p class="muted small">
-              Salaries, bonuses, consulting, pensions, or passive income. Social Security is
-              configured under Summary &amp; Household.
+              Salaries, bonuses, consulting, pensions, or passive income. Toggle /mo or /yr when
+              entering amounts.
             </p>
           </div>
-          <button
-            type="button"
-            class="btn btn--primary btn--sm"
-            onClick={() => {
-              const retDate = String(
-                getPath(config, "primary.retirement_date") ?? `${startYear + 15}-01-01`,
-              );
-              store.setConfigField("income_streams", [
-                ...streams,
-                {
-                  id: nextItemId(streams, "income"),
-                  name: "New income stream",
-                  owner: "primary",
-                  monthly_amount: 5000,
-                  start_date: `${startYear}-01-01`,
-                  end_date: retDate,
-                  growth_rate: 0,
-                  is_w2: true,
-                },
-              ]);
-            }}
-          >
-            + Add income
-          </button>
+          <div class="plan-toolbar__group">
+            {streams.length > 1 && (
+              <button type="button" class="btn btn--sm btn--ghost" onClick={toggleAllStreams}>
+                {allStreamsOpen ? "Collapse all" : "Expand all"}
+              </button>
+            )}
+            <button
+              type="button"
+              class="btn btn--primary btn--sm"
+              onClick={() => {
+                const retDate = String(
+                  getPath(config, "primary.retirement_date") ?? `${startYear + 15}-01-01`,
+                );
+                const newId = nextItemId(streams, "income");
+                setOpenStreamIds((prev) => ({ ...prev, [newId]: true }));
+                store.setConfigField("income_streams", [
+                  ...streams,
+                  {
+                    id: newId,
+                    name: "New income stream",
+                    owner: "primary",
+                    monthly_amount: 5000,
+                    start_date: `${startYear}-01-01`,
+                    end_date: retDate,
+                    growth_rate: 0,
+                    is_w2: true,
+                  },
+                ]);
+              }}
+            >
+              + Add income
+            </button>
+          </div>
         </div>
 
-        <div class="editor-cards-grid">
+        <div class="editor-items-list">
           {streams.map((item, index) => {
             const prefix = `income_streams.${index}`;
+            const keyId = String(item.id ?? index);
             const complexComp =
               item.base_salary != null || item.bonus != null || item.equity != null;
+            const monthly = Number(item.monthly_amount ?? 0);
+            const ownerLabel = ownerMap.get(String(item.owner ?? "primary")) ?? "You";
+            const yearsText =
+              item.start_date || item.end_date
+                ? `${String(item.start_date ?? "").slice(0, 4)}–${String(item.end_date ?? "").slice(0, 4)}`
+                : "";
             return (
-              <fieldset key={String(item.id ?? index)} class="editor-card">
-                <legend>{String(item.name ?? `Income ${index + 1}`)}</legend>
-                <Field store={store} field={{ path: `${prefix}.name`, label: "Income name" }} />
-                {complexComp ? (
-                  <p class="muted small">
-                    Uses structured salary/bonus/equity compensation fields. Edit detailed equity
-                    tranches in Assumptions &amp; Glidepath → Advanced JSON.
-                  </p>
-                ) : (
-                  <Field
-                    store={store}
-                    field={{
-                      path: `${prefix}.monthly_amount`,
-                      label: "Monthly amount ($)",
-                      kind: "number",
-                      min: 0,
-                    }}
-                  />
-                )}
-                <Field
-                  store={store}
-                  field={{ path: `${prefix}.start_date`, label: "Start date", kind: "date" }}
-                />
-                <Field
-                  store={store}
-                  field={{ path: `${prefix}.end_date`, label: "End date", kind: "date" }}
-                />
-                <Field
-                  store={store}
-                  field={{
-                    path: `${prefix}.owner`,
-                    label: "Owner",
-                    kind: "select",
-                    options: ownerOptionsFor(config),
-                    fallback: "primary",
-                  }}
-                />
-                <Field
-                  store={store}
-                  field={{
-                    path: `${prefix}.is_w2`,
-                    label: "W-2 wages (subject to payroll tax)",
-                    kind: "checkbox",
-                    fallback: true,
-                  }}
-                />
-                <Field
-                  store={store}
-                  field={{
-                    path: `${prefix}.growth_rate`,
-                    label: "Annual real growth (%)",
-                    kind: "percent",
-                    fallback: 0,
-                    optional: true,
-                  }}
-                />
-                <button
-                  type="button"
-                  class="btn btn--sm btn--danger"
-                  onClick={() =>
-                    store.replaceConfig(removeListItem(config, "income_streams", index))
-                  }
-                >
-                  Remove income
-                </button>
-              </fieldset>
+              <details
+                key={keyId}
+                class="editor-item"
+                open={Boolean(openStreamIds[keyId])}
+                onToggle={(e) => {
+                  const isOpen = e.currentTarget.open;
+                  setOpenStreamIds((prev) =>
+                    prev[keyId] === isOpen ? prev : { ...prev, [keyId]: isOpen },
+                  );
+                }}
+              >
+                <summary class="editor-item__summary">
+                  <span class="editor-item__title-group">
+                    <strong class="editor-item__name">
+                      {String(item.name ?? `Income ${index + 1}`)}
+                    </strong>
+                    {item.is_w2 !== false && <span class="pill">W-2</span>}
+                    <span class="muted small">
+                      {ownerLabel}
+                      {yearsText ? ` · ${yearsText}` : ""}
+                    </span>
+                  </span>
+                  <span class="editor-item__value mono">
+                    {complexComp ? "Structured comp" : `${fmtMoney(monthly * 12)}/yr`}
+                  </span>
+                </summary>
+                <div class="editor-item__body">
+                  <div class="editor-grid">
+                    <Field store={store} field={{ path: `${prefix}.name`, label: "Income name" }} />
+                    {complexComp ? (
+                      <p class="muted small">
+                        Uses structured salary/bonus/equity compensation fields. Edit detailed
+                        equity tranches in Assumptions &amp; Glidepath → Advanced JSON.
+                      </p>
+                    ) : (
+                      <FrequencyAmountField
+                        store={store}
+                        path={`${prefix}.monthly_amount`}
+                        defaultPeriod={item.is_w2 !== false ? "annual" : "monthly"}
+                      />
+                    )}
+                    <Field
+                      store={store}
+                      field={{ path: `${prefix}.start_date`, label: "Start date", kind: "date" }}
+                    />
+                    <Field
+                      store={store}
+                      field={{ path: `${prefix}.end_date`, label: "End date", kind: "date" }}
+                    />
+                    <Field
+                      store={store}
+                      field={{
+                        path: `${prefix}.owner`,
+                        label: "Owner",
+                        kind: "select",
+                        options: ownerOptionsFor(config),
+                        fallback: "primary",
+                      }}
+                    />
+                    <Field
+                      store={store}
+                      field={{
+                        path: `${prefix}.growth_rate`,
+                        label: "Annual real growth (%)",
+                        kind: "percent",
+                        fallback: 0,
+                        optional: true,
+                      }}
+                    />
+                    <Field
+                      store={store}
+                      field={{
+                        path: `${prefix}.is_w2`,
+                        label: "W-2 wages (subject to payroll tax)",
+                        kind: "checkbox",
+                        fallback: true,
+                      }}
+                    />
+                  </div>
+                  <div class="editor-item__footer">
+                    <button
+                      type="button"
+                      class="btn btn--sm btn--danger"
+                      onClick={() =>
+                        store.replaceConfig(removeListItem(config, "income_streams", index))
+                      }
+                    >
+                      Remove income
+                    </button>
+                  </div>
+                </div>
+              </details>
             );
           })}
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Social Security benefits</h2>
+        <p class="muted small">
+          Estimated age-67 Full Retirement Age monthly benefits and claiming ages (synced with
+          Summary &amp; Household).
+        </p>
+        <div class="editor-grid editor-grid--3col">
+          <Field
+            store={store}
+            field={{
+              path: "social_security.primary_benefit_at_67",
+              label: `${String(getPath(config, "primary.name") || "Primary")} benefit at 67 ($/mo)`,
+              kind: "number",
+              min: 0,
+              fallback: 3000,
+            }}
+          />
+          <Field
+            store={store}
+            field={{
+              path: "social_security.primary_claiming_age",
+              label: `${String(getPath(config, "primary.name") || "Primary")} claiming age`,
+              kind: "number",
+              min: 62,
+              max: 70,
+              step: 1,
+              fallback: 67,
+            }}
+          />
+          {hasSpouse && (
+            <>
+              <Field
+                store={store}
+                field={{
+                  path: "social_security.spouse_benefit_at_67",
+                  label: `${String(getPath(config, "spouse.name") || "Partner")} benefit at 67 ($/mo)`,
+                  kind: "number",
+                  min: 0,
+                  fallback: 2500,
+                }}
+              />
+              <Field
+                store={store}
+                field={{
+                  path: "social_security.spouse_claiming_age",
+                  label: `${String(getPath(config, "spouse.name") || "Partner")} claiming age`,
+                  kind: "number",
+                  min: 62,
+                  max: 70,
+                  step: 1,
+                  fallback: 67,
+                }}
+              />
+            </>
+          )}
+          <Field
+            store={store}
+            field={{
+              path: "social_security.cola_rate",
+              label: "Social Security COLA (%)",
+              kind: "percent",
+              min: 0,
+              max: 15,
+              fallback: Number(getPath(config, "economic.inflation") ?? 0.0254),
+              optional: true,
+            }}
+          />
         </div>
       </section>
 
@@ -1197,6 +1455,15 @@ export function PlanExpensesEditor({ store }: { store: PlanStore }) {
   const ageEvents = items(config, "age_events");
   const accounts = items(config, "accounts");
   const [error, setError] = useState("");
+  const [openExpenseIds, setOpenExpenseIds] = useState<Record<string, boolean>>(() => {
+    const initial: Record<string, boolean> = {};
+    if (expenses.length <= 2) {
+      expenses.forEach((e, idx) => {
+        initial[String(e.id ?? idx)] = true;
+      });
+    }
+    return initial;
+  });
   const startYear = startYearOf(config);
   const birthYear = birthYearOf(config, "primary") ?? startYear - 40;
   const endYear = Math.max(
@@ -1210,6 +1477,17 @@ export function PlanExpensesEditor({ store }: { store: PlanStore }) {
   const discretionaryMonthly = expenses
     .filter((e) => e.is_one_time !== true && e.is_must_spend === false)
     .reduce((sum, e) => sum + Number(e.monthly_amount ?? 0), 0);
+  const allExpensesOpen =
+    expenses.length > 0 && expenses.every((e, idx) => Boolean(openExpenseIds[String(e.id ?? idx)]));
+  const toggleAllExpenses = () => {
+    const next: Record<string, boolean> = {};
+    if (!allExpensesOpen) {
+      expenses.forEach((e, idx) => {
+        next[String(e.id ?? idx)] = true;
+      });
+    }
+    setOpenExpenseIds(next);
+  };
 
   return (
     <div class="plan-page">
@@ -1224,19 +1502,26 @@ export function PlanExpensesEditor({ store }: { store: PlanStore }) {
               </span>
             </h2>
             <p class="muted small">
-              Distinguish must-spend essentials from flexible discretionary items (with max stress /
-              guardrail reduction %).
+              Click any row to edit monthly or annual budgets, essential vs. flexible priority, and
+              max stress/guardrail cuts.
             </p>
           </div>
           <div class="plan-toolbar__group">
+            {expenses.length > 1 && (
+              <button type="button" class="btn btn--sm btn--ghost" onClick={toggleAllExpenses}>
+                {allExpensesOpen ? "Collapse all" : "Expand all"}
+              </button>
+            )}
             <button
               type="button"
               class="btn btn--primary btn--sm"
-              onClick={() =>
+              onClick={() => {
+                const newId = nextItemId(expenses, "expense");
+                setOpenExpenseIds((prev) => ({ ...prev, [newId]: true }));
                 store.setConfigField("expenses", [
                   ...expenses,
                   {
-                    id: nextItemId(expenses, "expense"),
+                    id: newId,
                     name: "New recurring expense",
                     monthly_amount: 1000,
                     start_date: `${startYear}-01-01`,
@@ -1245,19 +1530,21 @@ export function PlanExpensesEditor({ store }: { store: PlanStore }) {
                     is_must_spend: true,
                     min_reduction: 0,
                   },
-                ])
-              }
+                ]);
+              }}
             >
               + Add recurring
             </button>
             <button
               type="button"
               class="btn btn--sm"
-              onClick={() =>
+              onClick={() => {
+                const newId = nextItemId(expenses, "onetime");
+                setOpenExpenseIds((prev) => ({ ...prev, [newId]: true }));
                 store.setConfigField("expenses", [
                   ...expenses,
                   {
-                    id: nextItemId(expenses, "onetime"),
+                    id: newId,
                     name: "One-time purchase",
                     monthly_amount: 0,
                     is_one_time: true,
@@ -1269,8 +1556,8 @@ export function PlanExpensesEditor({ store }: { store: PlanStore }) {
                     is_must_spend: false,
                     min_reduction: 0.5,
                   },
-                ])
-              }
+                ]);
+              }}
             >
               + Add one-time
             </button>
@@ -1283,172 +1570,206 @@ export function PlanExpensesEditor({ store }: { store: PlanStore }) {
           </p>
         )}
 
-        <div class="editor-cards-grid">
+        <div class="editor-items-list">
           {expenses.map((item, index) => {
             const prefix = `expenses.${index}`;
+            const keyId = String(item.id ?? index);
             const isOneTime = item.is_one_time === true;
             const isMust = item.is_must_spend !== false;
+            const monthly = Number(item.monthly_amount ?? 0);
+            const amountSummary = isOneTime
+              ? `${fmtMoney(Number(item.one_time_amount ?? 0))} (${String(item.one_time_date ?? "").slice(0, 4)})`
+              : `${fmtMoney(monthly)}/mo · ${fmtMoney(monthly * 12)}/yr`;
             return (
-              <fieldset key={String(item.id ?? index)} class="editor-card">
-                <legend>
-                  {String(item.name ?? `Expense ${index + 1}`)}{" "}
-                  <span class="pill">
-                    {isOneTime ? "One-time" : isMust ? "Must spend" : "Flexible"}
+              <details
+                key={keyId}
+                class="editor-item"
+                open={Boolean(openExpenseIds[keyId])}
+                onToggle={(e) => {
+                  const isOpen = e.currentTarget.open;
+                  setOpenExpenseIds((prev) =>
+                    prev[keyId] === isOpen ? prev : { ...prev, [keyId]: isOpen },
+                  );
+                }}
+              >
+                <summary class="editor-item__summary">
+                  <span class="editor-item__title-group">
+                    <strong class="editor-item__name">
+                      {String(item.name ?? `Expense ${index + 1}`)}
+                    </strong>
+                    <span class="pill">
+                      {isOneTime ? "One-time" : isMust ? "Must spend" : "Flexible"}
+                    </span>
+                    {typeof item.category === "string" && item.category !== "general" && (
+                      <span class="muted small">{item.category}</span>
+                    )}
                   </span>
-                </legend>
-                <Field store={store} field={{ path: `${prefix}.name`, label: "Spending name" }} />
-                {isOneTime ? (
-                  <>
+                  <span class="editor-item__value mono">{amountSummary}</span>
+                </summary>
+                <div class="editor-item__body">
+                  <div class="editor-grid">
+                    <Field
+                      store={store}
+                      field={{ path: `${prefix}.name`, label: "Spending name" }}
+                    />
+                    {isOneTime ? (
+                      <>
+                        <Field
+                          store={store}
+                          field={{
+                            path: `${prefix}.one_time_amount`,
+                            label: "One-time amount ($)",
+                            kind: "number",
+                            min: 0,
+                          }}
+                        />
+                        <Field
+                          store={store}
+                          field={{
+                            path: `${prefix}.one_time_date`,
+                            label: "Payment date",
+                            kind: "date",
+                          }}
+                        />
+                      </>
+                    ) : (
+                      <>
+                        <FrequencyAmountField
+                          store={store}
+                          path={`${prefix}.monthly_amount`}
+                          defaultPeriod="monthly"
+                        />
+                        <Field
+                          store={store}
+                          field={{
+                            path: `${prefix}.start_date`,
+                            label: "Start date",
+                            kind: "date",
+                          }}
+                        />
+                        <Field
+                          store={store}
+                          field={{ path: `${prefix}.end_date`, label: "End date", kind: "date" }}
+                        />
+                      </>
+                    )}
                     <Field
                       store={store}
                       field={{
-                        path: `${prefix}.one_time_amount`,
-                        label: "One-time amount ($)",
-                        kind: "number",
-                        min: 0,
+                        path: `${prefix}.category`,
+                        label: "Category",
+                        kind: "select",
+                        options: [
+                          { value: "general", label: "General" },
+                          { value: "housing", label: "Housing" },
+                          { value: "medical", label: "Medical / healthcare" },
+                          { value: "education", label: "Education" },
+                          { value: "charity", label: "Charity" },
+                          { value: "travel", label: "Travel" },
+                        ],
+                        fallback: "general",
                       }}
                     />
                     <Field
                       store={store}
                       field={{
-                        path: `${prefix}.one_time_date`,
-                        label: "Payment date",
-                        kind: "date",
+                        path: `${prefix}.is_must_spend`,
+                        label: "Must-spend essential",
+                        kind: "checkbox",
+                        fallback: true,
                       }}
                     />
-                  </>
-                ) : (
-                  <>
-                    <Field
-                      store={store}
-                      field={{
-                        path: `${prefix}.monthly_amount`,
-                        label: "Monthly amount ($)",
-                        kind: "number",
-                        min: 0,
-                      }}
-                    />
-                    <Field
-                      store={store}
-                      field={{ path: `${prefix}.start_date`, label: "Start date", kind: "date" }}
-                    />
-                    <Field
-                      store={store}
-                      field={{ path: `${prefix}.end_date`, label: "End date", kind: "date" }}
-                    />
-                  </>
-                )}
-                <Field
-                  store={store}
-                  field={{
-                    path: `${prefix}.category`,
-                    label: "Category",
-                    kind: "select",
-                    options: [
-                      { value: "general", label: "General" },
-                      { value: "housing", label: "Housing" },
-                      { value: "medical", label: "Medical / healthcare" },
-                      { value: "education", label: "Education" },
-                      { value: "charity", label: "Charity" },
-                      { value: "travel", label: "Travel" },
-                    ],
-                    fallback: "general",
-                  }}
-                />
-                <Field
-                  store={store}
-                  field={{
-                    path: `${prefix}.is_must_spend`,
-                    label: "Must-spend essential",
-                    kind: "checkbox",
-                    fallback: true,
-                  }}
-                />
-                {!isMust && (
-                  <Field
-                    store={store}
-                    field={{
-                      path: `${prefix}.min_reduction`,
-                      label: "Max stress / guardrail cut (%)",
-                      kind: "percent",
-                      min: 0,
-                      max: 100,
-                      fallback: 0,
-                      hint: "How much this item can be cut under guardrails or stress pullbacks.",
-                    }}
-                  />
-                )}
-                <details class="nested-details">
-                  <summary>Growth, tax &amp; account funding</summary>
-                  <Field
-                    store={store}
-                    field={{
-                      path: `${prefix}.real_growth_rate`,
-                      label: "Real growth above inflation (%)",
-                      kind: "percent",
-                      fallback: Number(item.growth_rate ?? 0),
-                      optional: true,
-                    }}
-                  />
-                  <Field
-                    store={store}
-                    field={{
-                      path: `${prefix}.tax_deductible`,
-                      label: "Tax-deductible charity",
-                      kind: "checkbox",
-                      fallback: false,
-                    }}
-                  />
-                  <Field
-                    store={store}
-                    field={{
-                      path: `${prefix}.hsa_qualified`,
-                      label: "HSA-qualified medical expense",
-                      kind: "checkbox",
-                      fallback: false,
-                    }}
-                  />
-                  <label class="row" htmlFor={configFieldId(`${prefix}.funding_account`)}>
-                    <span>Dedicated funding account</span>
-                    <select
-                      id={configFieldId(`${prefix}.funding_account`)}
-                      value={String(item.funding_account ?? "")}
-                      onChange={(e) => {
-                        const selectedId = e.currentTarget.value;
-                        const chosen = accounts.find((a) => String(a.id) === selectedId);
-                        let next = setPath(config, `${prefix}.funding_account`, selectedId);
-                        if (chosen && String(chosen.type) === "hsa") {
-                          next = setPath(next, `${prefix}.hsa_qualified`, true);
+                    {!isMust && (
+                      <Field
+                        store={store}
+                        field={{
+                          path: `${prefix}.min_reduction`,
+                          label: "Max stress / guardrail cut (%)",
+                          kind: "percent",
+                          min: 0,
+                          max: 100,
+                          fallback: 0,
+                          hint: "How much this item can be cut under guardrails or stress pullbacks.",
+                        }}
+                      />
+                    )}
+                  </div>
+                  <details class="nested-details">
+                    <summary>Growth, tax &amp; account funding</summary>
+                    <div class="editor-grid" style={{ marginTop: "8px" }}>
+                      <Field
+                        store={store}
+                        field={{
+                          path: `${prefix}.real_growth_rate`,
+                          label: "Real growth above inflation (%)",
+                          kind: "percent",
+                          fallback: Number(item.growth_rate ?? 0),
+                          optional: true,
+                        }}
+                      />
+                      <Field
+                        store={store}
+                        field={{
+                          path: `${prefix}.tax_deductible`,
+                          label: "Tax-deductible charity",
+                          kind: "checkbox",
+                          fallback: false,
+                        }}
+                      />
+                      <Field
+                        store={store}
+                        field={{
+                          path: `${prefix}.hsa_qualified`,
+                          label: "HSA-qualified medical expense",
+                          kind: "checkbox",
+                          fallback: false,
+                        }}
+                      />
+                      <label class="row" htmlFor={configFieldId(`${prefix}.funding_account`)}>
+                        <span>Dedicated funding account</span>
+                        <select
+                          id={configFieldId(`${prefix}.funding_account`)}
+                          value={String(item.funding_account ?? "")}
+                          onChange={(e) => {
+                            const selectedId = e.currentTarget.value;
+                            const chosen = accounts.find((a) => String(a.id) === selectedId);
+                            let next = setPath(config, `${prefix}.funding_account`, selectedId);
+                            if (chosen && String(chosen.type) === "hsa") {
+                              next = setPath(next, `${prefix}.hsa_qualified`, true);
+                            }
+                            store.replaceConfig(next);
+                          }}
+                        >
+                          <option value="">General cash flow / withdrawal order</option>
+                          {accounts
+                            .filter((a) => !["pre_tax", "roth"].includes(effectiveAccountTax(a)))
+                            .map((a) => (
+                              <option key={String(a.id)} value={String(a.id)}>
+                                {String(a.name ?? a.id)}
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+                    </div>
+                  </details>
+                  <div class="editor-item__footer">
+                    <button
+                      type="button"
+                      class="btn btn--sm btn--danger"
+                      onClick={() => {
+                        try {
+                          store.replaceConfig(removeListItem(config, "expenses", index));
+                          setError("");
+                        } catch (caught) {
+                          setError(caught instanceof Error ? caught.message : String(caught));
                         }
-                        store.replaceConfig(next);
                       }}
                     >
-                      <option value="">General cash flow / withdrawal order</option>
-                      {accounts
-                        .filter((a) => !["pre_tax", "roth"].includes(effectiveAccountTax(a)))
-                        .map((a) => (
-                          <option key={String(a.id)} value={String(a.id)}>
-                            {String(a.name ?? a.id)}
-                          </option>
-                        ))}
-                    </select>
-                  </label>
-                </details>
-                <button
-                  type="button"
-                  class="btn btn--sm btn--danger"
-                  onClick={() => {
-                    try {
-                      store.replaceConfig(removeListItem(config, "expenses", index));
-                      setError("");
-                    } catch (caught) {
-                      setError(caught instanceof Error ? caught.message : String(caught));
-                    }
-                  }}
-                >
-                  Remove
-                </button>
-              </fieldset>
+                      Remove
+                    </button>
+                  </div>
+                </div>
+              </details>
             );
           })}
         </div>
@@ -2818,17 +3139,6 @@ export function PlanAssumptionsEditor({ store }: { store: PlanStore }) {
             >
               <option value="gaussian">Monte Carlo (Gaussian)</option>
               <option value="historical">Historical sequences</option>
-            </select>
-          </label>
-          <label class="row">
-            <span>Macro rate preset</span>
-            <select
-              value={store.scenario?.value ?? "mean"}
-              onChange={(e) => store.setScenario?.(e.currentTarget.value as MacroScenario)}
-            >
-              <option value="optimistic">Optimistic</option>
-              <option value="mean">Average (default)</option>
-              <option value="pessimistic">Pessimistic</option>
             </select>
           </label>
           <label class="row">

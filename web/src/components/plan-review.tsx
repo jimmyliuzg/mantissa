@@ -12,10 +12,11 @@ interface PlanReviewProps {
   config: unknown;
   sims: number;
   onRun: () => void;
+  onEditInputs?: () => void;
 }
 
-/** Read-only preflight for every uploaded config. All data remains local. */
-export function PlanReview({ config, sims, onRun }: PlanReviewProps) {
+/** Read-only preflight for imported or shared configs. All data remains local. */
+export function PlanReview({ config, sims, onRun, onEditInputs }: PlanReviewProps) {
   const review = summarizePlan(config);
   const root = config as Record<string, unknown>;
   const basicAssumptions = review.assumptions.filter(
@@ -36,9 +37,19 @@ export function PlanReview({ config, sims, onRun }: PlanReviewProps) {
             browser.
           </p>
         </div>
-        <button type="button" class="btn btn--primary" onClick={onRun}>
-          Run projection →
-        </button>
+        <div class="plan-toolbar__group">
+          <a href="#/" class="btn btn--ghost">
+            ← Home
+          </a>
+          {onEditInputs && (
+            <button type="button" class="btn" onClick={onEditInputs}>
+              Edit inputs first
+            </button>
+          )}
+          <button type="button" class="btn btn--primary" onClick={onRun}>
+            Run projection →
+          </button>
+        </div>
       </header>
 
       {typeof root.state === "string" && stateTaxNotice(root.state) && (

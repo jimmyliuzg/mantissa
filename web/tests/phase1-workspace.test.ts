@@ -428,6 +428,16 @@ describe("Phase 1 reactive workspace UI", () => {
     expect(removeSpouseBtn).toBeDefined();
     await act(async () => removeSpouseBtn!.click());
 
+    // First click arms inline confirmation without immediately mutating the plan.
+    expect(JSON.parse(sessionStorage.getItem("mantissa:config") ?? "{}").spouse?.name).toBe(
+      "Partner",
+    );
+    const confirmRemoveBtn = [...host.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Confirm remove spouse"),
+    );
+    expect(confirmRemoveBtn).toBeDefined();
+    await act(async () => confirmRemoveBtn!.click());
+
     const savedAfterRemove = JSON.parse(sessionStorage.getItem("mantissa:config") ?? "{}");
     expect(savedAfterRemove.spouse).toBeNull();
     expect(savedAfterRemove.social_security?.spouse_benefit_at_67).toBe(0);

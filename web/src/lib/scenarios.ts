@@ -261,6 +261,34 @@ export function duplicateScenario(
   };
 }
 
+export function createScenarioFromConfig(
+  workspace: ScenarioWorkspace,
+  config: unknown,
+  customName: string,
+  notes = "",
+): ScenarioWorkspace {
+  if (workspace.scenarios.length >= MAX_SCENARIOS) {
+    throw new Error(`You can save up to ${MAX_SCENARIOS} scenarios for comparison.`);
+  }
+  const id = makeId(workspace.scenarios);
+  const name = (
+    customName.trim() || configPlanName(config, `Scenario ${workspace.scenarios.length + 1}`)
+  ).slice(0, 80);
+  const nextConfig = setPath(deepClone(config), "name", name);
+  const created: SavedScenario = {
+    id,
+    name,
+    notes,
+    isBaseline: false,
+    config: nextConfig,
+    updatedAt: Date.now(),
+  };
+  return {
+    activeId: created.id,
+    scenarios: [...workspace.scenarios, created],
+  };
+}
+
 export function renameScenario(
   workspace: ScenarioWorkspace,
   id: string,

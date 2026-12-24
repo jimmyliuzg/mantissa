@@ -1,4 +1,4 @@
-import { type MacroScenario, type McMethod, engine } from "@engine";
+import { type MacroScenario, type McMethod, type RunResult, engine } from "@engine";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { fmtMoney, fmtPct } from "../lib/format";
 import {
@@ -8,6 +8,7 @@ import {
   configFingerprint,
   extractScenarioSummary,
 } from "../lib/scenarios";
+import { ConfirmButton } from "./confirm-button";
 
 interface ScenarioManagerProps {
   workspace: ScenarioWorkspace;
@@ -23,7 +24,12 @@ interface ScenarioManagerProps {
   onPromote: (id: string) => void;
   onSyncBaseFacts: (targetId: string) => void;
   onBatchSummaries: (
-    updates: Array<{ id: string; fingerprint: string; summary: SavedScenario["summary"] }>,
+    updates: Array<{
+      id: string;
+      fingerprint: string;
+      summary: SavedScenario["summary"];
+      result?: RunResult;
+    }>,
   ) => void;
 }
 
@@ -100,6 +106,7 @@ export function ScenarioManager({
         id: string;
         fingerprint: string;
         summary: SavedScenario["summary"];
+        result?: RunResult;
       }> = [];
       const snapshotList = workspace.scenarios.map((s) => ({
         id: s.id,
@@ -131,6 +138,7 @@ export function ScenarioManager({
             scenario: macroScenario,
             stochastic,
           }),
+          result: res,
         });
       }
       if (mountedRef.current) onBatchSummaries(updates);
@@ -338,11 +346,11 @@ export function ScenarioManager({
                         </>
                       )}
                       {workspace.scenarios.length > 1 && (
-                        <button
-                          type="button"
-                          class="btn btn--sm btn--danger"
+                        <ConfirmButton
+                          label="Delete"
+                          confirmLabel="Confirm delete"
                           disabled={runningAll}
-                          onClick={() => {
+                          onConfirm={() => {
                             try {
                               onDelete(s.id);
                               setError("");
@@ -350,9 +358,7 @@ export function ScenarioManager({
                               setError(e instanceof Error ? e.message : String(e));
                             }
                           }}
-                        >
-                          Delete
-                        </button>
+                        />
                       )}
                     </div>
                   </>

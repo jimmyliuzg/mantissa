@@ -51,14 +51,25 @@ interface EvaluatedStrategy extends StrategyPreset {
   spouseMonthly: number;
 }
 
+export interface SocialSecurityExplorerCache {
+  evalSims: number;
+  evaluated: EvaluatedStrategy[];
+}
+
 export function SocialSecurityExplorer({
   store,
   method,
   seed,
+  cache,
+  onSaveAsScenario,
+  canSaveScenario = false,
 }: {
   store: PlanStore;
   method: McMethod;
   seed: number;
+  cache?: { current: SocialSecurityExplorerCache | null };
+  onSaveAsScenario?: (config: unknown, suggestedName: string) => void;
+  canSaveScenario?: boolean;
 }) {
   const config = store.config.value;
   const hasSpouse = getPath(config, "spouse") != null;
@@ -69,10 +80,10 @@ export function SocialSecurityExplorer({
   const primaryLongevity = Number(getPath(config, "primary.longevity_age") ?? 92);
   const spouseLongevity = Number(getPath(config, "spouse.longevity_age") ?? 92);
 
-  const [evalSims, setEvalSims] = useState(250);
+  const [evalSims, setEvalSims] = useState(cache?.current?.evalSims ?? 250);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState("");
-  const [evaluated, setEvaluated] = useState<EvaluatedStrategy[]>([]);
+  const [evaluated, setEvaluated] = useState<EvaluatedStrategy[]>(cache?.current?.evaluated ?? []);
 
   const singlePreview = useMemo(() => {
     return [62, 65, 67, 70].map((age) => ({
@@ -160,9 +171,11 @@ export function SocialSecurityExplorer({
           }),
         );
         setEvaluated(rows);
+        if (cache) cache.current = { evalSims, evaluated: rows };
       } catch (err) {
         aborted = true;
         setEvaluated([]);
+        if (cache) cache.current = null;
         throw err;
       }
     } catch (e) {
@@ -303,13 +316,30 @@ export function SocialSecurityExplorer({
                         <td class="num-col">{fmtMoney(row.result.kpis.medianFinalNetWorth)}</td>
                         <td>
                           {!isCurrent && (
-                            <button
-                              type="button"
-                              class="btn btn--sm"
-                              onClick={() => store.replaceConfig(row.config)}
-                            >
-                              Apply ages
-                            </button>
+                            <div class="plan-toolbar__group">
+                              <button
+                                type="button"
+                                class="btn btn--sm"
+                                onClick={() => store.replaceConfig(row.config)}
+                              >
+                                Apply ages
+                              </button>
+                              {onSaveAsScenario && (
+                                <button
+                                  type="button"
+                                  class="btn btn--sm btn--ghost"
+                                  disabled={!canSaveScenario}
+                                  title={
+                                    canSaveScenario
+                                      ? "Save this Social Security strategy as a new scenario"
+                                      : "Maximum scenarios reached"
+                                  }
+                                  onClick={() => onSaveAsScenario(row.config, `SS: ${row.label}`)}
+                                >
+                                  Save as scenario
+                                </button>
+                              )}
+                            </div>
                           )}
                         </td>
                       </tr>

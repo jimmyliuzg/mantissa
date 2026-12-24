@@ -31,6 +31,7 @@ export interface PlanStore {
   removeConfigField(path: string): void;
   replaceConfig(config: unknown): void;
   loadScenarioConfig(config: unknown, resetHistory?: boolean): void;
+  loadCachedResult(result: RunResult): void;
   setSims(n: number): void;
   setMethod(m: McMethod): void;
   setScenario(s: MacroScenario): void;
@@ -113,6 +114,18 @@ export function createPlanStore(
     revision++;
     isCurrent.value = false;
     save();
+  }
+  function loadCachedResult(result: RunResult) {
+    generation++;
+    completed = requested;
+    active = null;
+    isCurrent.value = true;
+    state.value = {
+      kind: "ready",
+      result,
+      runId: requested,
+      runtimeMs: result.runtimeMs,
+    };
   }
   function setSims(n: number) {
     if (sims.value === n) return;
@@ -250,6 +263,7 @@ export function createPlanStore(
     draftSaved,
     replaceConfig,
     loadScenarioConfig,
+    loadCachedResult,
     setConfigField,
     removeConfigField,
     setSims,

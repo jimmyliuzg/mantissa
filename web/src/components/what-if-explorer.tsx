@@ -146,26 +146,60 @@ const SWEEP_SPECS: Record<
   },
 };
 
+export interface WhatIfCache {
+  dimension: SweepDimension;
+  sweepSims: number;
+  sweepRows: SweepRow[];
+  solverGoal: "spending" | "retirement";
+  targetRate: number;
+  solverOutcome: SolverOutcome | null;
+}
+
 export function WhatIfExplorer({
   store,
   method,
   seed,
+  cache,
+  onSaveAsScenario,
+  canSaveScenario = false,
 }: {
   store: PlanStore;
   method: McMethod;
   seed: number;
+  cache?: { current: WhatIfCache | null };
+  onSaveAsScenario?: (config: unknown, suggestedName: string) => void;
+  canSaveScenario?: boolean;
 }) {
-  const [dimension, setDimension] = useState<SweepDimension>("retirement_shift");
-  const [sweepSims, setSweepSims] = useState(250);
+  const [dimension, setDimension] = useState<SweepDimension>(
+    cache?.current?.dimension ?? "retirement_shift",
+  );
+  const [sweepSims, setSweepSims] = useState(cache?.current?.sweepSims ?? 250);
   const [runningSweep, setRunningSweep] = useState(false);
-  const [sweepRows, setSweepRows] = useState<SweepRow[]>([]);
+  const [sweepRows, setSweepRows] = useState<SweepRow[]>(cache?.current?.sweepRows ?? []);
   const [sweepError, setSweepError] = useState("");
 
-  const [solverGoal, setSolverGoal] = useState<"spending" | "retirement">("spending");
-  const [targetRate, setTargetRate] = useState(90);
+  const [solverGoal, setSolverGoal] = useState<"spending" | "retirement">(
+    cache?.current?.solverGoal ?? "spending",
+  );
+  const [targetRate, setTargetRate] = useState(cache?.current?.targetRate ?? 90);
   const [runningSolver, setRunningSolver] = useState(false);
-  const [solverOutcome, setSolverOutcome] = useState<SolverOutcome | null>(null);
+  const [solverOutcome, setSolverOutcome] = useState<SolverOutcome | null>(
+    cache?.current?.solverOutcome ?? null,
+  );
   const [solverError, setSolverError] = useState("");
+
+  function syncCache(next: Partial<WhatIfCache>) {
+    if (!cache) return;
+    cache.current = {
+      dimension,
+      sweepSims,
+      sweepRows,
+      solverGoal,
+      targetRate,
+      solverOutcome,
+      ...next,
+    };
+  }
 
   async function runSweep() {
     setRunningSweep(true);
@@ -208,9 +242,11 @@ export function WhatIfExplorer({
           }),
         );
         setSweepRows(rows);
+        syncCache({ sweepRows: rows });
       } catch (err) {
         aborted = true;
         setSweepRows([]);
+        syncCache({ sweepRows: [] });
         throw err;
       }
     } catch (e) {
@@ -265,19 +301,23 @@ export function WhatIfExplorer({
         if (!bestRes) {
           const cfg = buildVariantConfig(baseConfig, "spending_scale", 0.5);
           const { res } = await evaluate(cfg);
-          setSolverOutcome({
+          const out = {
             headline: `Even at 50% of current spending, adjusted funding is ${fmtPct(res.outcomes?.adjusted_spending_met_rate ?? res.kpis.successRate)}`,
             detail: `Target was ${fmtPct(target)} across ${sweepSims} ${method} runs (seed ${seed}).`,
             candidateConfig: cfg,
             result: res,
-          });
+          };
+          setSolverOutcome(out);
+          syncCache({ solverOutcome: out });
         } else {
-          setSolverOutcome({
+          const out = {
             headline: `Up to ${Math.round(bestScale * 100)}% of current spending meets ${fmtPct(target)} adjusted funding`,
             detail: `Achieved ${fmtPct(bestRes.outcomes?.adjusted_spending_met_rate ?? bestRes.kpis.successRate)} funded · Median final net worth ${fmtMoney(bestRes.kpis.medianFinalNetWorth)} (${sweepSims} ${method} runs, seed ${seed}).`,
             candidateConfig: bestCfg,
             result: bestRes,
-          });
+          };
+          setSolverOutcome(out);
+          syncCache({ solverOutcome: out });
         }
       } else {
         // Earliest retirement shift between -10 and +10 years
@@ -312,12 +352,14 @@ export function WhatIfExplorer({
               : bestShift < 0
                 ? `${Math.abs(bestShift)} year(s) earlier (${newDate.slice(0, 4)})`
                 : `${bestShift} year(s) later (${newDate.slice(0, 4)})`;
-          setSolverOutcome({
+          const out = {
             headline: `Earliest qualifying retirement: ${shiftText}`,
             detail: `Achieved ${fmtPct(bestRes.outcomes?.adjusted_spending_met_rate ?? bestRes.kpis.successRate)} adjusted budget funded · Median final net worth ${fmtMoney(bestRes.kpis.medianFinalNetWorth)}.`,
             candidateConfig: bestCfg,
             result: bestRes,
-          });
+          };
+          setSolverOutcome(out);
+          syncCache({ solverOutcome: out });
         }
       }
     } catch (e) {
@@ -340,7 +382,11 @@ export function WhatIfExplorer({
             Parameter to vary
             <select
               value={dimension}
-              onChange={(e) => setDimension(e.currentTarget.value as SweepDimension)}
+              onChange={(e) => {
+                const next = e.currentTarget.value as SweepDimension;
+                setDimension(next);
+                syncCache({ dimension: next });
+              }}
             >
               <option value="retirement_shift">Primary retirement timing (±4 yrs)</option>
               <option value="spending_scale">Annual spending (80% – 120%)</option>
@@ -412,13 +458,35 @@ export function WhatIfExplorer({
                     <td class="num-col">{fmtMoney(row.result.kpis.medianFinalNetWorth)}</td>
                     <td>
                       {!row.isBaseline && (
-                        <button
-                          type="button"
-                          class="btn btn--sm"
-                          onClick={() => store.replaceConfig(row.config)}
-                        >
-                          Apply to plan
-                        </button>
+                        <div class="plan-toolbar__group">
+                          <button
+                            type="button"
+                            class="btn btn--sm"
+                            onClick={() => store.replaceConfig(row.config)}
+                          >
+                            Apply to plan
+                          </button>
+                          {onSaveAsScenario && (
+                            <button
+                              type="button"
+                              class="btn btn--sm btn--ghost"
+                              disabled={!canSaveScenario}
+                              title={
+                                canSaveScenario
+                                  ? "Save this variation as a separate scenario for side-by-side comparison"
+                                  : "Maximum scenarios reached — delete one in Scenario Manager first"
+                              }
+                              onClick={() =>
+                                onSaveAsScenario(
+                                  row.config,
+                                  `${SWEEP_SPECS[dimension].title}: ${row.label}`,
+                                )
+                              }
+                            >
+                              Save as scenario
+                            </button>
+                          )}
+                        </div>
                       )}
                     </td>
                   </tr>
@@ -479,13 +547,35 @@ export function WhatIfExplorer({
             <p class="small" style={{ margin: "4px 0 8px" }}>
               {solverOutcome.detail}
             </p>
-            <button
-              type="button"
-              class="btn btn--sm btn--primary"
-              onClick={() => store.replaceConfig(solverOutcome.candidateConfig)}
-            >
-              Apply solved plan
-            </button>
+            <div class="plan-toolbar__group">
+              <button
+                type="button"
+                class="btn btn--sm btn--primary"
+                onClick={() => store.replaceConfig(solverOutcome.candidateConfig)}
+              >
+                Apply solved plan
+              </button>
+              {onSaveAsScenario && (
+                <button
+                  type="button"
+                  class="btn btn--sm"
+                  disabled={!canSaveScenario}
+                  title={
+                    canSaveScenario
+                      ? "Save solved plan as a separate scenario"
+                      : "Maximum scenarios reached"
+                  }
+                  onClick={() =>
+                    onSaveAsScenario(
+                      solverOutcome.candidateConfig,
+                      `Solved (${solverGoal}, ${targetRate}%)`,
+                    )
+                  }
+                >
+                  Save as scenario
+                </button>
+              )}
+            </div>
           </div>
         )}
       </section>

@@ -505,8 +505,9 @@ describe("mcPending UI components", () => {
 
     const textDuringMc = host.textContent ?? "";
     expect(textDuringMc).toContain(
-      "Deterministic cash flow is up to date. Monte Carlo simulations are still running…",
+      "Deterministic cash flow is ready — Monte Carlo probabilities are updating…",
     );
+    expect(textDuringMc).toContain("Cash flow live · MC running…");
     expect(textDuringMc).toContain("Deterministic warning visible immediately");
     expect(textDuringMc).toContain("Computing Monte Carlo range…");
     expect(textDuringMc).toContain(
@@ -518,7 +519,7 @@ describe("mcPending UI components", () => {
     expect(host.querySelector(".series--fan-edge")).toBeNull();
 
     const csvButton = [...host.querySelectorAll("button")].find(
-      (b) => b.textContent === "Download cash-flow CSV",
+      (b) => b.textContent === "Download cash-flow (.csv)",
     ) as HTMLButtonElement;
     expect(csvButton.disabled).toBe(true);
 
@@ -529,7 +530,7 @@ describe("mcPending UI components", () => {
     });
 
     const textAfterMc = host.textContent ?? "";
-    expect(textAfterMc).not.toContain("Monte Carlo simulations are still running");
+    expect(textAfterMc).not.toContain("Monte Carlo probabilities are updating");
     expect(textAfterMc).not.toContain("Computing Monte Carlo range…");
     expect(textAfterMc).toContain("$1.25M");
     expect(textAfterMc).toContain("92.0%");

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { fmtMoney } from "../lib/format";
-import { stateTaxNotice } from "../lib/state-tax";
+import { US_STATES, stateTaxNotice } from "../lib/state-tax";
 import { DEFAULT_ANSWERS, type WizardAnswers, buildSlimConfig, savingsTotal } from "../slim/types";
 
 const STEPS: ReadonlyArray<{
@@ -16,7 +16,7 @@ const STEPS: ReadonlyArray<{
   { key: "state", title: "What state do you live in?" },
   { key: "hasSocialSecurity", title: "Estimated Social Security benefit" },
   { key: "risk", title: "How much investment risk are you comfortable with?" },
-  { key: "review", title: "Review and download" },
+  { key: "review", title: "Review your plan" },
 ];
 
 export const WIZARD_DRAFT_KEY = "mantissa:wizard-draft";
@@ -45,7 +45,7 @@ function loadDraft(): { step: number; answers: WizardAnswers } {
         answers.spendingStrategy = "fixed";
       if (!["none", "stock_index", "balanced", "income"].includes(answers.incomeProfile))
         answers.incomeProfile = "stock_index";
-      if (!STATES.some((state) => state.code === answers.state)) answers.state = "CA";
+      if (!US_STATES.some((state) => state.code === answers.state)) answers.state = "CA";
       return {
         step: Number.isInteger(saved.step)
           ? Math.max(0, Math.min(STEPS.length - 1, saved.step))
@@ -559,7 +559,7 @@ function Step({ stepKey, answers, onChange }: StepProps) {
               value={answers.state}
               onChange={(e) => onChange("state", (e.currentTarget as HTMLSelectElement).value)}
             >
-              {STATES.map((s) => (
+              {US_STATES.map((s) => (
                 <option key={s.code} value={s.code}>
                   {s.name}
                 </option>
@@ -845,56 +845,3 @@ function ChoiceField<T extends string | boolean>({
     </div>
   );
 }
-
-const STATES: ReadonlyArray<{ code: string; name: string }> = [
-  { code: "AL", name: "Alabama" },
-  { code: "AK", name: "Alaska" },
-  { code: "AZ", name: "Arizona" },
-  { code: "AR", name: "Arkansas" },
-  { code: "CA", name: "California" },
-  { code: "CO", name: "Colorado" },
-  { code: "CT", name: "Connecticut" },
-  { code: "DE", name: "Delaware" },
-  { code: "FL", name: "Florida" },
-  { code: "GA", name: "Georgia" },
-  { code: "HI", name: "Hawaii" },
-  { code: "ID", name: "Idaho" },
-  { code: "IL", name: "Illinois" },
-  { code: "IN", name: "Indiana" },
-  { code: "IA", name: "Iowa" },
-  { code: "KS", name: "Kansas" },
-  { code: "KY", name: "Kentucky" },
-  { code: "LA", name: "Louisiana" },
-  { code: "ME", name: "Maine" },
-  { code: "MD", name: "Maryland" },
-  { code: "MA", name: "Massachusetts" },
-  { code: "MI", name: "Michigan" },
-  { code: "MN", name: "Minnesota" },
-  { code: "MS", name: "Mississippi" },
-  { code: "MO", name: "Missouri" },
-  { code: "MT", name: "Montana" },
-  { code: "NE", name: "Nebraska" },
-  { code: "NV", name: "Nevada" },
-  { code: "NH", name: "New Hampshire" },
-  { code: "NJ", name: "New Jersey" },
-  { code: "NM", name: "New Mexico" },
-  { code: "NY", name: "New York" },
-  { code: "NC", name: "North Carolina" },
-  { code: "ND", name: "North Dakota" },
-  { code: "OH", name: "Ohio" },
-  { code: "OK", name: "Oklahoma" },
-  { code: "OR", name: "Oregon" },
-  { code: "PA", name: "Pennsylvania" },
-  { code: "RI", name: "Rhode Island" },
-  { code: "SC", name: "South Carolina" },
-  { code: "SD", name: "South Dakota" },
-  { code: "TN", name: "Tennessee" },
-  { code: "TX", name: "Texas" },
-  { code: "UT", name: "Utah" },
-  { code: "VT", name: "Vermont" },
-  { code: "VA", name: "Virginia" },
-  { code: "WA", name: "Washington" },
-  { code: "WV", name: "West Virginia" },
-  { code: "WI", name: "Wisconsin" },
-  { code: "WY", name: "Wyoming" },
-];

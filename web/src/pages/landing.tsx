@@ -81,9 +81,11 @@ export function Landing({ onOpenViewer, onOpenWizard }: LandingProps) {
       const res = await fetch(`${base.replace(/\/$/, "")}${samplePath}`);
       if (!res.ok) throw new Error(`sample fetch failed (${res.status})`);
       const parsed = validateConfig(JSON.parse(await res.text()));
-      sessionStorage.setItem("mantissa:config", JSON.stringify(parsed));
+      const serialized = JSON.stringify(parsed);
+      sessionStorage.setItem("mantissa:config", serialized);
       sessionStorage.removeItem("mantissa:run-options");
-      sessionStorage.removeItem("mantissa:reviewed-config");
+      // Built-in samples skip the preflight PlanReview wall and run immediately.
+      sessionStorage.setItem("mantissa:reviewed-config", serialized);
       onOpenViewer();
     } catch (e) {
       setErr(`Could not load the sample: ${e instanceof Error ? e.message : String(e)}`);
@@ -152,12 +154,12 @@ export function Landing({ onOpenViewer, onOpenWizard }: LandingProps) {
           </span>
         </button>
         <button type="button" class="tile" onClick={onDemo} disabled={loadingSample !== null}>
-          <span class="tile-badge">Fictional data</span>
+          <span class="tile-badge">Instant demo</span>
           <span class="tile-title">
             {loadingSample === "demo" ? "Loading sample…" : "Explore a sample plan"}
           </span>
           <span class="tile-body">
-            See how projections, tax buckets, and Monte Carlo outcomes work using fabricated data.
+            Jump straight into a working projection with fictional data — no setup required.
           </span>
         </button>
         <label
@@ -194,8 +196,10 @@ export function Landing({ onOpenViewer, onOpenWizard }: LandingProps) {
 
       <section class="landing-samples" aria-label="Fabricated sample plans">
         <div class="landing-samples__header">
-          <h2>Try a fabricated scenario</h2>
-          <p class="muted small">All sample plans use completely fictional household figures.</p>
+          <h2>Or start from a specific scenario</h2>
+          <p class="muted small">
+            Three fictional households illustrating different retirement phases.
+          </p>
         </div>
         <div class="sample-cards">
           {SAMPLE_PLANS.map((sample) => (

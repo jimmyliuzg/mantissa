@@ -214,7 +214,7 @@ describe("mounted viewer lifecycle", () => {
       expect.objectContaining({ name: "Updated synthetic plan" }),
       { simulations: 1000, method: "gaussian", seed: 314159 },
     );
-    expect(location.hash).toBe("#/review");
+    expect(location.hash).toBe("#/review/plan-summary");
     expect(JSON.parse(sessionStorage.getItem("mantissa:config")!)).toMatchObject({
       name: "Updated synthetic plan",
     });
