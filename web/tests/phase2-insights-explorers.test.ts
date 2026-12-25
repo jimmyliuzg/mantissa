@@ -1,8 +1,7 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { h, render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import rothExplorerSource from "../src/components/roth-conversion-explorer.tsx?raw";
 import type { CashFlowRow, RunResult } from "../src/engine/types";
 
 const mocks = vi.hoisted(() => ({
@@ -227,12 +226,8 @@ afterEach(() => {
 
 describe("Phase 2 Insights, Explorers v2, RPC Bridge & Full Plan", () => {
   it("contains zero hardcoded 2025 tax brackets, deductions, or IRMAA thresholds in roth-conversion-explorer.tsx", () => {
-    const src = readFileSync(
-      resolve(__dirname, "../src/components/roth-conversion-explorer.tsx"),
-      "utf-8",
-    );
-    expect(src).not.toMatch(/STD_DEDUCTION_2025|BRACKET_TOP_2025|IRMAA_TIER1_2025/);
-    expect(src).not.toMatch(/\b212_?000\b|\b106_?000\b|\b206_?700\b|\b96_?950\b/);
+    expect(rothExplorerSource).not.toMatch(/STD_DEDUCTION_2025|BRACKET_TOP_2025|IRMAA_TIER1_2025/);
+    expect(rothExplorerSource).not.toMatch(/\b212_?000\b|\b106_?000\b|\b206_?700\b|\b96_?950\b/);
   });
 
   it("isolates callRpc from planStore cancel() and slices ltcEvents across worker chunks", async () => {

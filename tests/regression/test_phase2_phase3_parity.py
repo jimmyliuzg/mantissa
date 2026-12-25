@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -656,11 +658,38 @@ def test_pyodide_run_deterministic_and_sharded_ltc_parity_with_native():
     assert sharded_res["cashFlow"] == single_res["cashFlow"]
 
 
+def _ensure_wheel(tmp_path: Path) -> Path:
+    """Return the vendored wheel if already built, otherwise build one into tmp_path."""
+    if _WHEEL_PATH.exists():
+        return _WHEEL_PATH
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    if importlib.util.find_spec("pip") is not None:
+        cmd = [
+            sys.executable,
+            "-m",
+            "pip",
+            "wheel",
+            "--no-deps",
+            "-w",
+            str(dist_dir),
+            str(_REPO_ROOT),
+        ]
+    elif shutil.which("uv") is not None:
+        cmd = ["uv", "build", "--wheel", "--out-dir", str(dist_dir), str(_REPO_ROOT)]
+    else:
+        pytest.skip(f"No prebuilt wheel at {_WHEEL_PATH} and neither pip nor uv is available")
+    subprocess.run(cmd, check=True, capture_output=True, text=True)
+    wheels = sorted(dist_dir.glob("mantissa-*.whl"))
+    assert wheels, f"Wheel build produced no mantissa-*.whl in {dist_dir}"
+    return wheels[-1]
+
+
 def test_built_wheel_imports_and_runs_without_cli_or_optional_deps(tmp_path):
     """Smoke-test the unpacked wheel with click, tabulate, matplotlib, and reportlab blocked."""
-    assert _WHEEL_PATH.exists(), f"Missing built wheel at {_WHEEL_PATH}"
+    wheel_path = _ensure_wheel(tmp_path)
     wheel_dir = tmp_path / "unpacked_wheel"
-    with zipfile.ZipFile(_WHEEL_PATH, "r") as zf:
+    with zipfile.ZipFile(wheel_path, "r") as zf:
         zf.extractall(wheel_dir)
 
     config = _parity_explorer_plan()
