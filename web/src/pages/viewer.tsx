@@ -69,6 +69,7 @@ import {
 import { cashFlowCsv, downloadFile, extendedCashFlowCsv, markdownReport } from "../lib/export";
 import { fmtMoney } from "../lib/format";
 import { focusConfigField, items } from "../lib/guided-editor";
+import { extractChartTimelineEvents } from "../lib/milestones";
 import {
   MAX_SCENARIOS,
   type SavedScenario,
@@ -1421,6 +1422,7 @@ function Ready({
   }
 
   const baselinePercentiles = overlayInfo?.percentiles ?? [];
+  const timelineEvents = extractChartTimelineEvents(config);
 
   // Overview
   return (
@@ -1503,6 +1505,7 @@ function Ready({
           legacyGoal={legacyGoal}
           baselinePercentiles={baselinePercentiles}
           mcPending={mcPending}
+          events={timelineEvents}
         />
 
         {overlayInfo && (

@@ -25,6 +25,9 @@ export default defineConfig({
       "@engine": fileURLToPath(new URL("./src/engine/index.ts", import.meta.url)),
     },
   },
+  worker: {
+    format: "es",
+  },
   build: {
     target: "es2022",
     sourcemap: true,

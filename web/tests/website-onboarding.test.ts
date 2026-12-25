@@ -143,10 +143,15 @@ describe("website onboarding reliability", () => {
     expect(sessionStorage.getItem("mantissa:config")).toBe("existing-plan");
     expect(host.querySelector('[role="alert"]')?.textContent).toContain("Could not import");
   });
-  it("makes the sample a primary landing action and removes the unavailable report", () => {
+  it("offers streamlined entry points without a redundant demo tile", () => {
     act(() => render(h(Landing, { onOpenViewer() {}, onOpenWizard() {} }), host));
     expect(host.textContent).toContain("Start a plan");
-    expect(host.textContent).toContain("Explore a sample plan");
+    expect(host.textContent).toContain("Import a plan");
+    expect(host.textContent).toContain("Start from a specific scenario");
+    expect(host.querySelectorAll(".tiles > .tile")).toHaveLength(2);
+    expect(host.querySelectorAll(".sample-card")).toHaveLength(3);
+    expect(host.textContent).not.toContain("Explore a sample plan");
+    expect(host.textContent).not.toContain("Instant demo");
     expect(host.textContent).not.toContain("Coming soon");
   });
 });

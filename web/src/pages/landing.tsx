@@ -94,11 +94,6 @@ export function Landing({ onOpenViewer, onOpenWizard }: LandingProps) {
     }
   }
 
-  async function onDemo(e: Event) {
-    e.preventDefault();
-    await loadSample("/demo.json", "demo");
-  }
-
   async function onFile(file: File) {
     setErr(null);
     try {
@@ -147,19 +142,10 @@ export function Landing({ onOpenViewer, onOpenWizard }: LandingProps) {
 
       <div class="tiles">
         <button type="button" class="tile tile--wizard" onClick={onOpenWizard}>
-          <span class="tile-badge">Recommended</span>
+          <span class="tile-badge">Guided setup</span>
           <span class="tile-title">Start a plan</span>
           <span class="tile-body">
             A 9-step guided setup. Add detailed accounts and rules after your first estimate.
-          </span>
-        </button>
-        <button type="button" class="tile" onClick={onDemo} disabled={loadingSample !== null}>
-          <span class="tile-badge">Instant demo</span>
-          <span class="tile-title">
-            {loadingSample === "demo" ? "Loading sample…" : "Explore a sample plan"}
-          </span>
-          <span class="tile-body">
-            Jump straight into a working projection with fictional data — no setup required.
           </span>
         </button>
         <label
@@ -172,12 +158,12 @@ export function Landing({ onOpenViewer, onOpenWizard }: LandingProps) {
           onDrop={onDrop}
         >
           <span class="tile-badge">JSON file</span>
-          <span class="tile-title">Import an existing plan</span>
+          <span class="tile-title">Import a plan</span>
           <span class="tile-body">
             Drop or choose a Mantissa .json file. Validated and simulated on your device.
           </span>
           <input
-            aria-label="Import an existing plan"
+            aria-label="Import a plan"
             type="file"
             accept=".json,application/json"
             onChange={(e) => {
@@ -194,11 +180,11 @@ export function Landing({ onOpenViewer, onOpenWizard }: LandingProps) {
         </p>
       )}
 
-      <section class="landing-samples" aria-label="Fabricated sample plans">
+      <section class="landing-samples" aria-label="Start from a specific scenario">
         <div class="landing-samples__header">
-          <h2>Or start from a specific scenario</h2>
+          <h2>Start from a specific scenario</h2>
           <p class="muted small">
-            Three fictional households illustrating different retirement phases.
+            Jump straight into a working projection with one of three fictional households.
           </p>
         </div>
         <div class="sample-cards">

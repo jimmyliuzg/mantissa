@@ -8,7 +8,7 @@ import type { Engine } from "./types";
 import { createWorkerEngine } from "./worker-client";
 
 export const engine: Engine = createWorkerEngine(
-  () => new Worker(new URL("./worker.ts", import.meta.url)),
+  () => new Worker(new URL("./worker.ts", import.meta.url), { type: "module" }),
 );
 export {
   EngineRpcUnavailableError,

@@ -502,7 +502,7 @@ footer {
 
 .tiles {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--sp-14);
   margin-top: var(--sp-20);
 }

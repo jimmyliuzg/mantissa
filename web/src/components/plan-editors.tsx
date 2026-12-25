@@ -14,6 +14,12 @@ import {
   removeListItem,
   setSavingsOrder,
 } from "../lib/guided-editor";
+import {
+  MILESTONE_VISUALS,
+  computeLifePhases,
+  extractPlanMilestones,
+  groupMilestonesByYear,
+} from "../lib/milestones";
 import { US_STATES, stateTaxNotice } from "../lib/state-tax";
 import type { PlanStore } from "../state/plan-store";
 import { ConfirmButton } from "./confirm-button";
@@ -210,350 +216,625 @@ function birthYearOf(config: unknown, who: "primary" | "spouse"): number | null 
   return Number.isFinite(yr) && yr > 1900 ? yr : null;
 }
 
-function computeMilestones(config: unknown): Array<{ year: number; label: string; kind: string }> {
-  const list: Array<{ year: number; label: string; kind: string }> = [];
-  const start = startYearOf(config);
-  list.push({ year: start, label: "Plan start", kind: "start" });
-
-  for (const who of ["primary", "spouse"] as const) {
-    if (getPath(config, who) == null) continue;
-    const name = String(getPath(config, `${who}.name`) ?? (who === "primary" ? "You" : "Partner"));
-    const birth = birthYearOf(config, who);
-    const retYr = Number(String(getPath(config, `${who}.retirement_date`) ?? "").slice(0, 4));
-    const longAge = Number(getPath(config, `${who}.longevity_age`) ?? 90);
-    const ssAge = Number(getPath(config, `social_security.${who}_claiming_age`) ?? 67);
-    const ssBen = Number(getPath(config, `social_security.${who}_benefit_at_67`) ?? 0);
-
-    if (Number.isFinite(retYr) && retYr >= start) {
-      list.push({ year: retYr, label: `${name} retires`, kind: "retire" });
-    }
-    if (birth) {
-      const yr59 = birth + 60;
-      if (yr59 > start)
-        list.push({ year: yr59, label: `${name} penalty-free (59½+)`, kind: "tax" });
-      const yr65 = birth + 65;
-      if (yr65 > start) list.push({ year: yr65, label: `${name} Medicare (65)`, kind: "health" });
-      if (ssBen > 0 && birth + ssAge >= start) {
-        list.push({ year: birth + ssAge, label: `${name} claims SS (${ssAge})`, kind: "ss" });
-      }
-      const rmdAge = birth >= 1960 ? 75 : 73;
-      if (birth + rmdAge > start) {
-        list.push({ year: birth + rmdAge, label: `${name} RMDs begin (${rmdAge})`, kind: "rmd" });
-      }
-      if (birth + longAge >= start) {
-        list.push({ year: birth + longAge, label: `${name} plan end (${longAge})`, kind: "end" });
-      }
-    }
-  }
-
-  for (const he of items(config, "housing_events")) {
-    const yr = Number(String(he.event_date ?? "").slice(0, 4));
-    if (Number.isFinite(yr) && yr >= start) {
-      list.push({ year: yr, label: String(he.name ?? "Housing event"), kind: "housing" });
-    }
-  }
-  for (const wf of items(config, "windfalls")) {
-    const yr = Number(String(wf.date ?? "").slice(0, 4));
-    if (Number.isFinite(yr) && yr >= start) {
-      list.push({ year: yr, label: String(wf.name ?? "Windfall"), kind: "windfall" });
-    }
-  }
-
-  return list.sort((a, b) => a.year - b.year);
+/* ============================================================================
+ * 1. Summary & Household (Snapshot Hero + People-First Cards + Life Phases)
+ * ========================================================================== */
+function personInitials(name: string, fallback: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return fallback;
+  const first = parts[0] ?? "";
+  if (parts.length === 1) return first.slice(0, 2).toUpperCase();
+  const last = parts[parts.length - 1] ?? "";
+  return `${first[0] ?? ""}${last[0] ?? ""}`.toUpperCase();
 }
 
-/* ============================================================================
- * 1. Summary & Household
- * ========================================================================== */
 export function PlanSummaryEditor({ store }: { store: PlanStore }) {
   const config = store.config.value;
   const dependents = items(config, "dependents");
-  const milestones = computeMilestones(config);
+  const accounts = items(config, "accounts");
+  const mortgages = items(config, "mortgages");
+  const debts = items(config, "debts");
+
+  const allMilestones = extractPlanMilestones(config);
+  const lifeMilestones = allMilestones.filter((m) => m.tier === "life");
+  const cashflowCount = allMilestones.length - lifeMilestones.length;
+  const [showCashEvents, setShowCashEvents] = useState(false);
+  const visibleMilestones = showCashEvents ? allMilestones : lifeMilestones;
+  const yearGroups = groupMilestonesByYear(config, visibleMilestones);
+  const phases = computeLifePhases(config);
+  const totalPhaseYears = phases.reduce((s, p) => s + p.years, 0) || 1;
+
   const hasSpouse = getPath(config, "spouse") != null;
+  const startYr = startYearOf(config);
+  const planName = String(getPath(config, "name") || "Retirement plan");
+  const stateCode = String(getPath(config, "state") || "CA").toUpperCase();
+  const stateEntry = US_STATES.find((s) => s.code === stateCode);
+  const stateLabel = stateEntry ? `${stateEntry.name} (${stateEntry.code})` : stateCode;
+  const balanceDate = String(getPath(config, "balance_date") ?? "");
+  const legacyGoal = Number(getPath(config, "legacy_goal") ?? 0);
+
+  const totalAssets = accounts.reduce((sum, a) => sum + Number(a.balance ?? 0), 0);
+  const totalDebt =
+    mortgages.reduce((sum, m) => sum + Number(m.balance ?? m.principal ?? 0), 0) +
+    debts.reduce((sum, d) => sum + Number(d.balance ?? 0), 0);
+  const currentNetWorth = totalAssets - totalDebt;
+
+  const pBirth = birthYearOf(config, "primary");
+  const sBirth = hasSpouse ? birthYearOf(config, "spouse") : null;
+  const pRetYr = Number(String(getPath(config, "primary.retirement_date") ?? "").slice(0, 4));
+  const pLong = Number(getPath(config, "primary.longevity_age") ?? 90);
+  const sLong = Number(getPath(config, "spouse.longevity_age") ?? 90);
+  const yearsToRetire = Number.isFinite(pRetYr) ? Math.max(0, pRetYr - startYr) : 0;
+  const horizonEndYear = Math.max(
+    startYr + 1,
+    pBirth ? pBirth + pLong : startYr + 40,
+    sBirth ? sBirth + sLong : startYr + 1,
+  );
+  const retirementRunway = Math.max(
+    0,
+    horizonEndYear - (Number.isFinite(pRetYr) ? Math.max(startYr, pRetYr) : startYr),
+  );
+
+  const addSpouse = () => {
+    const pBirthStr = String(getPath(config, "primary.birth_date") ?? "1980-01-01");
+    const pRetStr = String(getPath(config, "primary.retirement_date") ?? "2045-01-01");
+    let next = setPath(config, "spouse", {
+      name: "Partner",
+      birth_date: pBirthStr,
+      retirement_date: pRetStr,
+      longevity_age: 92,
+      coverage_type: "auto",
+    });
+    const existingSs = getPath(next, "social_security");
+    if (existingSs == null || typeof existingSs !== "object") {
+      next = setPath(next, "social_security", {
+        primary_benefit_at_67: 0,
+        primary_claiming_age: 67,
+        spouse_benefit_at_67: 0,
+        spouse_claiming_age: 67,
+      });
+    } else {
+      if (getPath(next, "social_security.spouse_benefit_at_67") == null) {
+        next = setPath(next, "social_security.spouse_benefit_at_67", 0);
+      }
+      if (getPath(next, "social_security.spouse_claiming_age") == null) {
+        next = setPath(next, "social_security.spouse_claiming_age", 67);
+      }
+    }
+    store.replaceConfig(next);
+  };
+
+  const removeSpouse = () => {
+    let next = setPath(config, "spouse", null);
+    const accts = items(next, "accounts").map((a) =>
+      a.owner === "spouse" ? { ...a, owner: "primary" } : a,
+    );
+    next = setPath(next, "accounts", accts);
+    const streams = items(next, "income_streams").map((s) =>
+      s.owner === "spouse" ? { ...s, owner: "primary" } : s,
+    );
+    next = setPath(next, "income_streams", streams);
+    if (getPath(next, "social_security") != null) {
+      next = setPath(next, "social_security.spouse_benefit_at_67", 0);
+    }
+    store.replaceConfig(next);
+  };
+
+  const stateNoticeText = stateTaxNotice(stateCode);
 
   return (
-    <div class="plan-page">
-      <section class="panel">
-        <h2>My financial journey</h2>
-        <p class="muted small">
-          Key retirement, healthcare, Social Security, housing, and RMD milestones derived from your
-          plan dates.
-        </p>
-        <ol class="milestone-track">
-          {milestones.map((m, idx) => (
-            <li key={`${m.year}-${m.label}-${idx}`} class="milestone-item" data-kind={m.kind}>
-              <span class="milestone-item__year mono">{m.year}</span>
-              <span class="milestone-item__label">{m.label}</span>
-            </li>
-          ))}
-        </ol>
-      </section>
-
-      <section class="panel">
-        <h2>Plan basics</h2>
-        <div class="editor-grid">
-          <Field store={store} field={{ path: "name", label: "Plan name" }} />
-          <Field
-            store={store}
-            field={{ path: "balance_date", label: "Statement date", kind: "date", optional: true }}
-          />
-          <Field
-            store={store}
-            field={{
-              path: "state",
-              label: "State of residence",
-              kind: "select",
-              options: US_STATES.map((s) => ({ value: s.code, label: `${s.name} (${s.code})` })),
-              fallback: "CA",
-              hint: "Full model for CA, 0% for no-tax states (with WA LTCG), and simplified schedules for 25 other major states + DC.",
-            }}
-          />
-          <Field
-            store={store}
-            field={{
-              path: "legacy_goal",
-              label: "Legacy goal (today’s dollars)",
-              kind: "number",
-              min: 0,
-            }}
-          />
-          {hasSpouse && (
-            <Field
-              store={store}
-              field={{
-                path: "survivor_expense_ratio",
-                label: "Survivor spending ratio (%)",
-                kind: "percent",
-                min: 10,
-                max: 100,
-                fallback: 0.75,
-                optional: true,
-                hint: "Share of household expenses that continues after the first spouse passes.",
-              }}
-            />
-          )}
+    <div class="plan-page summary-page">
+      {/* Tier 1: Household Snapshot Hero */}
+      <section class="panel summary-hero">
+        <div class="summary-hero__top">
+          <div>
+            <div class="summary-hero__eyebrow">
+              <span class="pill pill--accent">
+                {hasSpouse ? "Married Filing Jointly" : "Single"}
+              </span>
+              <span class="pill">{stateLabel}</span>
+              {balanceDate && <span class="muted small">Balances as of {balanceDate}</span>}
+            </div>
+            <h2 class="summary-hero__title">{planName}</h2>
+          </div>
         </div>
-        {typeof getPath(config, "state") === "string" &&
-          stateTaxNotice(String(getPath(config, "state"))) && (
-            <output class="coverage-notice" style={{ marginTop: "10px" }}>
-              {stateTaxNotice(String(getPath(config, "state")))}
-            </output>
-          )}
+
+        <div class="summary-kpis">
+          <div class="summary-kpi">
+            <span class="summary-kpi__label">Starting net worth</span>
+            <strong class="summary-kpi__value mono">{fmtMoney(currentNetWorth)}</strong>
+            <span class="summary-kpi__sub muted small">
+              {fmtMoney(totalAssets)} assets
+              {totalDebt > 0 ? ` · ${fmtMoney(totalDebt)} debt` : ""}
+            </span>
+          </div>
+          <div class="summary-kpi">
+            <span class="summary-kpi__label">Time to retirement</span>
+            <strong class="summary-kpi__value mono">
+              {yearsToRetire === 0
+                ? "Retired"
+                : `${yearsToRetire} yr${yearsToRetire === 1 ? "" : "s"}`}
+            </strong>
+            <span class="summary-kpi__sub muted small">
+              {Number.isFinite(pRetYr) ? `Target year ${pRetYr}` : `Starts ${startYr}`}
+            </span>
+          </div>
+          <div class="summary-kpi">
+            <span class="summary-kpi__label">Retirement runway</span>
+            <strong class="summary-kpi__value mono">{retirementRunway} yrs</strong>
+            <span class="summary-kpi__sub muted small">Modeled through {horizonEndYear}</span>
+          </div>
+          <div class="summary-kpi">
+            <span class="summary-kpi__label">Legacy goal</span>
+            <strong class="summary-kpi__value mono">
+              {legacyGoal > 0 ? fmtMoney(legacyGoal) : "No target"}
+            </strong>
+            <span class="summary-kpi__sub muted small">
+              {hasSpouse
+                ? `Survivor spend ${Math.round(Number(getPath(config, "survivor_expense_ratio") ?? 0.75) * 100)}%`
+                : "Today’s purchasing power"}
+            </span>
+          </div>
+        </div>
+
+        {stateNoticeText && <output class="coverage-notice">{stateNoticeText}</output>}
+
+        <details class="summary-edit-drawer">
+          <summary class="summary-edit-drawer__trigger">Edit plan settings &amp; location</summary>
+          <div class="summary-edit-drawer__body">
+            <div class="editor-grid">
+              <Field store={store} field={{ path: "name", label: "Plan name" }} />
+              <Field
+                store={store}
+                field={{
+                  path: "balance_date",
+                  label: "Statement date",
+                  kind: "date",
+                  optional: true,
+                }}
+              />
+              <Field
+                store={store}
+                field={{
+                  path: "state",
+                  label: "State of residence",
+                  kind: "select",
+                  options: US_STATES.map((s) => ({
+                    value: s.code,
+                    label: `${s.name} (${s.code})`,
+                  })),
+                  fallback: "CA",
+                  hint: "Full model for CA, 0% for no-tax states (with WA LTCG), and simplified schedules for 25 other major states + DC.",
+                }}
+              />
+              <Field
+                store={store}
+                field={{
+                  path: "legacy_goal",
+                  label: "Legacy goal (today’s dollars)",
+                  kind: "number",
+                  min: 0,
+                }}
+              />
+              {hasSpouse && (
+                <Field
+                  store={store}
+                  field={{
+                    path: "survivor_expense_ratio",
+                    label: "Survivor spending ratio (%)",
+                    kind: "percent",
+                    min: 10,
+                    max: 100,
+                    fallback: 0.75,
+                    optional: true,
+                    hint: "Share of household expenses that continues after the first spouse passes.",
+                  }}
+                />
+              )}
+            </div>
+          </div>
+        </details>
       </section>
 
+      {/* Tier 2: People-First Household Roster & Dependents */}
       <section class="panel">
         <div class="section-header-row">
           <div>
-            <h2>Household, healthcare &amp; Social Security</h2>
+            <h2>Household members</h2>
             <p class="muted small">
-              Enter age-67 FRA monthly Social Security quotes; the engine adjusts for claiming age
-              and survivor rules.
+              Ages, retirement timing, healthcare path, and Social Security at a glance. Expand any
+              card to edit.
             </p>
           </div>
           {!hasSpouse ? (
-            <button
-              type="button"
-              class="btn btn--sm"
-              onClick={() => {
-                const pBirth = String(getPath(config, "primary.birth_date") ?? "1980-01-01");
-                const pRet = String(getPath(config, "primary.retirement_date") ?? "2045-01-01");
-                let next = setPath(config, "spouse", {
-                  name: "Partner",
-                  birth_date: pBirth,
-                  retirement_date: pRet,
-                  longevity_age: 92,
-                  coverage_type: "auto",
-                });
-                const existingSs = getPath(next, "social_security");
-                if (existingSs == null || typeof existingSs !== "object") {
-                  next = setPath(next, "social_security", {
-                    primary_benefit_at_67: 0,
-                    primary_claiming_age: 67,
-                    spouse_benefit_at_67: 0,
-                    spouse_claiming_age: 67,
-                  });
-                } else {
-                  if (getPath(next, "social_security.spouse_benefit_at_67") == null) {
-                    next = setPath(next, "social_security.spouse_benefit_at_67", 0);
-                  }
-                  if (getPath(next, "social_security.spouse_claiming_age") == null) {
-                    next = setPath(next, "social_security.spouse_claiming_age", 67);
-                  }
-                }
-                store.replaceConfig(next);
-              }}
-            >
+            <button type="button" class="btn btn--sm" onClick={addSpouse}>
               + Add spouse / partner
             </button>
           ) : (
             <ConfirmButton
               label="Remove spouse"
               confirmLabel="Confirm remove spouse"
-              onConfirm={() => {
-                let next = setPath(config, "spouse", null);
-                const accts = items(next, "accounts").map((a) =>
-                  a.owner === "spouse" ? { ...a, owner: "primary" } : a,
-                );
-                next = setPath(next, "accounts", accts);
-                const streams = items(next, "income_streams").map((s) =>
-                  s.owner === "spouse" ? { ...s, owner: "primary" } : s,
-                );
-                next = setPath(next, "income_streams", streams);
-                if (getPath(next, "social_security") != null) {
-                  next = setPath(next, "social_security.spouse_benefit_at_67", 0);
-                }
-                store.replaceConfig(next);
-              }}
+              onConfirm={removeSpouse}
             />
           )}
         </div>
 
-        <div class="editor-cards-grid">
+        <div class="member-grid">
           {(["primary", "spouse"] as const)
             .filter((person) => getPath(config, person) != null)
-            .map((person) => (
-              <fieldset key={person} class="editor-card">
-                <legend>
-                  {String(
-                    getPath(config, `${person}.name`) ?? (person === "primary" ? "You" : "Partner"),
-                  )}
-                </legend>
-                <Field
-                  store={store}
-                  field={{
-                    path: `${person}.name`,
-                    label: `${person === "primary" ? "Your" : "Partner’s"} name`,
-                  }}
-                />
-                <Field
-                  store={store}
-                  field={{ path: `${person}.birth_date`, label: "Birth date", kind: "date" }}
-                />
-                <Field
-                  store={store}
-                  field={{
-                    path: `${person}.retirement_date`,
-                    label: "Retirement date",
-                    kind: "date",
-                  }}
-                />
-                <Field
-                  store={store}
-                  field={{
-                    path: `${person}.longevity_age`,
-                    label: "Plan through age",
-                    kind: "number",
-                    min: 1,
-                    max: 120,
-                    step: 1,
-                    fallback: 90,
-                  }}
-                />
-                <Field
-                  store={store}
-                  field={{
-                    path: `${person}.coverage_type`,
-                    label: "Healthcare coverage",
-                    kind: "select",
-                    options: COVERAGE_OPTIONS,
-                    fallback: "auto",
-                  }}
-                />
-                <Field
-                  store={store}
-                  field={{
-                    path: `social_security.${person}_benefit_at_67`,
-                    label: "Social Security at 67 ($/month)",
-                    kind: "number",
-                    min: 0,
-                    fallback: person === "primary" ? 3000 : 2500,
-                  }}
-                />
-                <Field
-                  store={store}
-                  field={{
-                    path: `social_security.${person}_claiming_age`,
-                    label: "Claim Social Security at age",
-                    kind: "number",
-                    min: 62,
-                    max: 70,
-                    fallback: 67,
-                  }}
-                />
-              </fieldset>
-            ))}
+            .map((person) => {
+              const pName = String(
+                getPath(config, `${person}.name`) ?? (person === "primary" ? "You" : "Partner"),
+              );
+              const bYr = birthYearOf(config, person);
+              const curAge = bYr ? Math.max(0, startYr - bYr) : null;
+              const retYr = Number(
+                String(getPath(config, `${person}.retirement_date`) ?? "").slice(0, 4),
+              );
+              const retAge = bYr && Number.isFinite(retYr) ? Math.max(0, retYr - bYr) : null;
+              const longAge = Number(getPath(config, `${person}.longevity_age`) ?? 90);
+              const cov = String(getPath(config, `${person}.coverage_type`) ?? "auto");
+              const covLabel = COVERAGE_OPTIONS.find((o) => o.value === cov)?.label ?? cov;
+              const ssBen = Number(getPath(config, `social_security.${person}_benefit_at_67`) ?? 0);
+              const ssAge = Number(getPath(config, `social_security.${person}_claiming_age`) ?? 67);
+              const rmdAge = bYr && bYr >= 1960 ? 75 : 73;
+
+              return (
+                <article key={person} class="member-card" data-role={person}>
+                  <div class="member-card__head">
+                    <div class="member-avatar" data-role={person} aria-hidden="true">
+                      {personInitials(pName, person === "primary" ? "P" : "S")}
+                    </div>
+                    <div class="member-card__identity">
+                      <div class="member-card__name-row">
+                        <h3>{pName}</h3>
+                        <span class="pill">{person === "primary" ? "Primary" : "Spouse"}</span>
+                      </div>
+                      <p class="member-card__ages muted small">
+                        {curAge !== null ? `Age ${curAge}` : "Birth date unset"}
+                        {" → "}
+                        {retAge !== null
+                          ? `Retires at ${retAge} (${retYr})`
+                          : Number.isFinite(retYr)
+                            ? `Retires ${retYr}`
+                            : "Retirement unset"}
+                        {" → "}
+                        Plan to {longAge}
+                      </p>
+                    </div>
+                  </div>
+
+                  <dl class="member-stats">
+                    <div>
+                      <dt>Social Security</dt>
+                      <dd class="mono">
+                        {ssBen > 0 ? `${fmtMoney(ssBen)}/mo · claim ${ssAge}` : "Not modeled"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>Healthcare</dt>
+                      <dd>{covLabel}</dd>
+                    </div>
+                    <div>
+                      <dt>RMDs begin</dt>
+                      <dd class="mono">
+                        Age {rmdAge}
+                        {bYr ? ` (${bYr + rmdAge})` : ""}
+                      </dd>
+                    </div>
+                  </dl>
+
+                  <details class="summary-edit-drawer">
+                    <summary class="summary-edit-drawer__trigger">
+                      Edit {pName}’s profile &amp; Social Security
+                    </summary>
+                    <div class="summary-edit-drawer__body">
+                      <div class="editor-grid">
+                        <Field
+                          store={store}
+                          field={{
+                            path: `${person}.name`,
+                            label: `${person === "primary" ? "Your" : "Partner’s"} name`,
+                          }}
+                        />
+                        <Field
+                          store={store}
+                          field={{
+                            path: `${person}.birth_date`,
+                            label: "Birth date",
+                            kind: "date",
+                          }}
+                        />
+                        <Field
+                          store={store}
+                          field={{
+                            path: `${person}.retirement_date`,
+                            label: "Retirement date",
+                            kind: "date",
+                          }}
+                        />
+                        <Field
+                          store={store}
+                          field={{
+                            path: `${person}.longevity_age`,
+                            label: "Plan through age",
+                            kind: "number",
+                            min: 1,
+                            max: 120,
+                            step: 1,
+                            fallback: 90,
+                          }}
+                        />
+                        <Field
+                          store={store}
+                          field={{
+                            path: `${person}.coverage_type`,
+                            label: "Healthcare coverage",
+                            kind: "select",
+                            options: COVERAGE_OPTIONS,
+                            fallback: "auto",
+                          }}
+                        />
+                        <Field
+                          store={store}
+                          field={{
+                            path: `social_security.${person}_benefit_at_67`,
+                            label: "Social Security at 67 ($/month)",
+                            kind: "number",
+                            min: 0,
+                            fallback: person === "primary" ? 3000 : 2500,
+                          }}
+                        />
+                        <Field
+                          store={store}
+                          field={{
+                            path: `social_security.${person}_claiming_age`,
+                            label: "Claim Social Security at age",
+                            kind: "number",
+                            min: 62,
+                            max: 70,
+                            fallback: 67,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </details>
+                </article>
+              );
+            })}
         </div>
 
-        <div class="editor-grid" style={{ marginTop: "12px" }}>
-          <Field
-            store={store}
-            field={{
-              path: "social_security.cola_rate",
-              label: "Social Security COLA (%)",
-              kind: "percent",
-              min: 0,
-              max: 15,
-              fallback: Number(getPath(config, "economic.inflation") ?? 0.0254),
-              optional: true,
-            }}
-          />
+        {/* Dependents + Shared SS COLA footer inside Household */}
+        <div class="household-subbar">
+          <div class="household-subbar__deps">
+            <div class="household-subbar__head">
+              <div>
+                <strong>Dependents ({dependents.length})</strong>
+                <span class="muted small">
+                  {" "}
+                  · Drives ACA household size (&lt;26) &amp; Child Tax Credit (&lt;17)
+                </span>
+              </div>
+              <button
+                type="button"
+                class="btn btn--sm"
+                onClick={() => {
+                  const next: ConfigObject = {
+                    name: `Child ${dependents.length + 1}`,
+                    birth_date: `${startYr - 5}-01-01`,
+                  };
+                  store.setConfigField("dependents", [...dependents, next]);
+                }}
+              >
+                + Add dependent
+              </button>
+            </div>
+            {dependents.length > 0 && (
+              <div class="editor-items-list" style={{ marginTop: "8px" }}>
+                {dependents.map((dep, index) => {
+                  const depBirth = Number(String(dep.birth_date ?? "").slice(0, 4));
+                  const depAge =
+                    Number.isFinite(depBirth) && depBirth > 1900
+                      ? Math.max(0, startYr - depBirth)
+                      : null;
+                  return (
+                    // biome-ignore lint/suspicious/noArrayIndexKey: dependents have no unique id in schema; index keeps focus stable while editing
+                    <details key={index} class="editor-item">
+                      <summary class="editor-item__summary">
+                        <span class="editor-item__title-group">
+                          <strong class="editor-item__name">
+                            {String(dep.name ?? `Child ${index + 1}`)}
+                          </strong>
+                          {depAge !== null && <span class="pill">Age {depAge}</span>}
+                          {Number.isFinite(depBirth) && depBirth > 1900 && (
+                            <span class="muted small">ACA through {depBirth + 26}</span>
+                          )}
+                        </span>
+                        <span class="muted small mono">{String(dep.birth_date ?? "")}</span>
+                      </summary>
+                      <div class="editor-item__body">
+                        <div class="editor-grid">
+                          <Field
+                            store={store}
+                            field={{ path: `dependents.${index}.name`, label: "Name" }}
+                          />
+                          <Field
+                            store={store}
+                            field={{
+                              path: `dependents.${index}.birth_date`,
+                              label: "Birth date",
+                              kind: "date",
+                            }}
+                          />
+                        </div>
+                        <div class="editor-item__footer">
+                          <button
+                            type="button"
+                            class="btn btn--sm btn--danger"
+                            onClick={() =>
+                              store.replaceConfig(removeListItem(config, "dependents", index))
+                            }
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      </div>
+                    </details>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <details class="summary-edit-drawer">
+            <summary class="summary-edit-drawer__trigger">
+              Social Security COLA:{" "}
+              <span class="mono">
+                {(
+                  Number(
+                    getPath(config, "social_security.cola_rate") ??
+                      getPath(config, "economic.inflation") ??
+                      0.0254,
+                  ) * 100
+                ).toFixed(2)}
+                %
+              </span>
+            </summary>
+            <div class="summary-edit-drawer__body">
+              <div class="editor-grid">
+                <Field
+                  store={store}
+                  field={{
+                    path: "social_security.cola_rate",
+                    label: "Social Security COLA (%)",
+                    kind: "percent",
+                    min: 0,
+                    max: 15,
+                    fallback: Number(getPath(config, "economic.inflation") ?? 0.0254),
+                    optional: true,
+                  }}
+                />
+              </div>
+            </div>
+          </details>
         </div>
       </section>
 
+      {/* Tier 3: Visual Life Phases Ribbon + Chronological Life Events */}
       <section class="panel">
         <div class="section-header-row">
           <div>
-            <h2>
-              Dependents <span class="muted small">({dependents.length})</span>
-            </h2>
+            <h2>Life phases &amp; financial journey</h2>
             <p class="muted small">
-              Children dynamically determine ACA household size (under 26) and Child Tax Credit
-              eligibility (under 17).
+              Your planning horizon segmented into key stages, followed by chronological life
+              milestones.
             </p>
           </div>
-          <button
-            type="button"
-            class="btn btn--sm"
-            onClick={() => {
-              const next: ConfigObject = {
-                name: `Child ${dependents.length + 1}`,
-                birth_date: `${startYearOf(config) - 5}-01-01`,
-              };
-              store.setConfigField("dependents", [...dependents, next]);
-            }}
-          >
-            + Add dependent
-          </button>
+          {cashflowCount > 0 && (
+            <fieldset class="segmented" aria-label="Journey event filter">
+              <button
+                type="button"
+                class={`segmented__btn ${!showCashEvents ? "segmented__btn--active" : ""}`}
+                aria-pressed={!showCashEvents}
+                onClick={() => setShowCashEvents(false)}
+              >
+                Life events ({lifeMilestones.length})
+              </button>
+              <button
+                type="button"
+                class={`segmented__btn ${showCashEvents ? "segmented__btn--active" : ""}`}
+                aria-pressed={showCashEvents}
+                onClick={() => setShowCashEvents(true)}
+              >
+                All (+{cashflowCount} windfalls)
+              </button>
+            </fieldset>
+          )}
         </div>
 
-        {dependents.length === 0 ? (
-          <p class="muted small">No dependents configured.</p>
-        ) : (
-          <div class="editor-cards-grid">
-            {dependents.map((dep, index) => (
-              // biome-ignore lint/suspicious/noArrayIndexKey: dependents have no unique id in schema; index keeps input focus stable while editing name
-              <fieldset key={index} class="editor-card">
-                <legend>{String(dep.name ?? `Child ${index + 1}`)}</legend>
-                <Field store={store} field={{ path: `dependents.${index}.name`, label: "Name" }} />
-                <Field
-                  store={store}
-                  field={{
-                    path: `dependents.${index}.birth_date`,
-                    label: "Birth date",
-                    kind: "date",
-                  }}
-                />
-                <button
-                  type="button"
-                  class="btn btn--sm btn--danger"
-                  onClick={() => store.replaceConfig(removeListItem(config, "dependents", index))}
+        {phases.length > 0 && (
+          <div class="life-phases" aria-label="Retirement life phases">
+            <div class="life-phases__bar">
+              {phases.map((phase) => (
+                <div
+                  key={phase.id}
+                  class="life-phases__seg"
+                  style={
+                    {
+                      flexGrow: phase.years,
+                      "--phase-color": phase.color,
+                    } as Record<string, string | number>
+                  }
+                  title={`${phase.label}: ${phase.startYear}–${phase.endYear} (${phase.years} yrs)`}
                 >
-                  Remove
-                </button>
-              </fieldset>
-            ))}
+                  <span class="life-phases__seg-bar" />
+                  <div class="life-phases__seg-meta">
+                    <strong>{phase.label}</strong>
+                    <span class="muted small mono">
+                      {phase.startYear}–{phase.endYear} · {phase.years}y
+                    </span>
+                    <span class="muted small">
+                      {Math.round((phase.years / totalPhaseYears) * 100)}% · {phase.subtitle}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
         )}
+
+        <ol class="journey-timeline journey-timeline--rail">
+          {yearGroups.map((group) => {
+            const lead = group.events[0];
+            const leadColor = lead ? MILESTONE_VISUALS[lead.kind].color : "var(--accent)";
+            return (
+              <li key={group.year} class="journey-year">
+                <div class="journey-year__stamp">
+                  <span class="journey-year__num mono">{group.year}</span>
+                  {group.primaryAge !== null && (
+                    <span class="journey-year__age muted small">
+                      Age {group.primaryAge}
+                      {group.spouseAge !== null ? ` / ${group.spouseAge}` : ""}
+                    </span>
+                  )}
+                </div>
+                <div class="journey-year__node" aria-hidden="true">
+                  <span class="journey-year__dot" style={{ borderColor: leadColor }} />
+                </div>
+                <div class="journey-year__events">
+                  {group.events.map((ev, idx) => {
+                    const vis = MILESTONE_VISUALS[ev.kind];
+                    return (
+                      <span
+                        key={`${group.year}-${ev.kind}-${ev.label}-${idx}`}
+                        class="journey-chip"
+                        data-kind={ev.kind}
+                        style={{ "--chip-accent": vis.color } as Record<string, string>}
+                      >
+                        <svg
+                          class="journey-chip__icon"
+                          viewBox="0 0 16 16"
+                          width="13"
+                          height="13"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="1.6"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                        >
+                          <path d={vis.iconPath} />
+                        </svg>
+                        <span class="journey-chip__label">{ev.label}</span>
+                        {ev.detail && <span class="journey-chip__detail mono">{ev.detail}</span>}
+                      </span>
+                    );
+                  })}
+                </div>
+              </li>
+            );
+          })}
+        </ol>
       </section>
     </div>
   );

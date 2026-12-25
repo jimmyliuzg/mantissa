@@ -383,6 +383,10 @@
 .ws-sidebar {
   position: sticky;
   top: 12px;
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
   background: var(--bg-elev);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
@@ -1006,42 +1010,377 @@
   background: var(--bg);
 }
 
-/* ---- Milestones Journey ---- */
-.milestone-track {
-  list-style: none;
-  margin: 8px 0 0;
-  padding: 4px 0;
+/* ---- Summary & Household Redesign (Snapshot Hero, People Cards, Life Phases, Timeline Rail) ---- */
+.summary-hero {
   display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+  flex-direction: column;
+  gap: 14px;
 }
-.milestone-item {
+.summary-hero__top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.summary-hero__eyebrow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  margin-bottom: 6px;
+}
+.summary-hero__title {
+  margin: 0 !important;
+  font-size: 20px !important;
+  letter-spacing: -0.015em;
+}
+.summary-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.summary-kpi {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 8px 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--border);
-  border-left: 3px solid var(--accent);
-  border-radius: var(--radius-sm);
   background: var(--bg);
-  min-width: 130px;
 }
-.milestone-item[data-kind="retire"] {
-  border-left-color: var(--good);
+.summary-kpi__label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--fg-muted);
 }
-.milestone-item[data-kind="housing"] {
-  border-left-color: var(--warn-line);
-}
-.milestone-item[data-kind="rmd"] {
-  border-left-color: var(--series-taxes);
-}
-.milestone-item__year {
-  font-size: 12px;
+.summary-kpi__value {
+  font-size: 18px;
   font-weight: 700;
-  color: var(--accent);
+  line-height: 1.25;
+  color: var(--fg);
 }
-.milestone-item__label {
+.summary-kpi__sub {
+  font-size: 11.5px;
+  line-height: 1.3;
+}
+.summary-edit-drawer {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+.summary-edit-drawer__trigger {
+  cursor: pointer;
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--accent);
+  user-select: none;
+}
+.summary-edit-drawer__trigger::-webkit-details-marker {
+  display: none;
+}
+.summary-edit-drawer__trigger::before {
+  content: "▸";
+  font-size: 11px;
+  transition: transform 0.12s ease;
+}
+.summary-edit-drawer[open] > .summary-edit-drawer__trigger::before {
+  transform: rotate(90deg);
+}
+.summary-edit-drawer__body {
+  margin-top: 12px;
+}
+
+/* People-first household member cards */
+.member-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+  gap: 14px;
+}
+.member-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+.member-card__head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.member-avatar {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-pill);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: 14px;
+  letter-spacing: 0.02em;
+  flex: none;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+}
+.member-avatar[data-role="spouse"] {
+  background: color-mix(in srgb, var(--acct-exempt) 14%, transparent);
+  color: var(--acct-exempt);
+  border-color: color-mix(in srgb, var(--acct-exempt) 40%, transparent);
+}
+.member-card__identity {
+  min-width: 0;
+  flex: 1;
+}
+.member-card__name-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.member-card__name-row h3 {
+  margin: 0;
+  font-size: 16px;
+}
+.member-card__ages {
+  margin: 2px 0 0;
+  line-height: 1.35;
+}
+.member-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+}
+.member-stats dt {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--fg-muted);
+  font-weight: 600;
+  margin-bottom: 2px;
+}
+.member-stats dd {
+  margin: 0;
   font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+.household-subbar {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.household-subbar__head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+}
+
+/* Proportional Life Phases Ribbon */
+.life-phases {
+  margin: 4px 0 14px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+.life-phases__bar {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+  flex-wrap: wrap;
+}
+.life-phases__seg {
+  flex: 1 1 115px;
+  min-width: 105px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.life-phases__seg-bar {
+  display: block;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--phase-color, var(--accent));
+  opacity: 0.85;
+}
+.life-phases__seg-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 12px;
+  line-height: 1.3;
+}
+.life-phases__seg-meta strong {
+  font-size: 12.5px;
+}
+
+/* ---- Chronological Life Events Journey Rail ---- */
+.journey-timeline {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  position: relative;
+}
+.journey-year {
+  display: grid;
+  grid-template-columns: 110px 22px minmax(0, 1fr);
+  gap: 8px 10px;
+  align-items: start;
+  padding: 9px 0;
+  position: relative;
+}
+.journey-year__node {
+  display: flex;
+  justify-content: center;
+  position: relative;
+  align-self: stretch;
+  padding-top: 6px;
+}
+.journey-year__node::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: -18px;
+  left: 50%;
+  width: 1.5px;
+  transform: translateX(-50%);
+  background: var(--border-strong);
+}
+.journey-year:first-child .journey-year__node::before {
+  top: 10px;
+}
+.journey-year:last-child .journey-year__node::before {
+  display: none;
+}
+.journey-year__dot {
+  position: relative;
+  z-index: 1;
+  width: 10px;
+  height: 10px;
+  border-radius: var(--radius-pill);
+  border: 2.5px solid var(--accent);
+  background: var(--bg-elev);
+}
+.journey-year__stamp {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-top: 2px;
+  text-align: right;
+}
+.journey-year__num {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--fg);
+}
+.journey-year__age {
+  font-size: 11px;
+}
+.journey-year__events {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+}
+.journey-year:last-child .journey-year__events {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+.journey-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--chip-accent, var(--accent));
+  background: var(--bg);
+  font-size: 12.5px;
+  line-height: 1.3;
+}
+.journey-chip__icon {
+  flex: none;
+  color: var(--chip-accent, var(--accent));
+}
+.journey-chip__detail {
+  font-size: 11px;
+  color: var(--fg-muted);
+  padding-left: 4px;
+  border-left: 1px solid var(--border);
+}
+@media (max-width: 900px) {
+  .summary-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .member-stats {
+    grid-template-columns: 1fr;
+  }
+}
+@media (max-width: 600px) {
+  .journey-year {
+    grid-template-columns: 1fr;
+    gap: 5px;
+  }
+  .journey-year__node {
+    display: none;
+  }
+  .journey-year__stamp {
+    flex-direction: row;
+    align-items: baseline;
+    text-align: left;
+    gap: 8px;
+  }
+}
+
+/* ---- Overview Chart Event Icon Legend ---- */
+.chart-event-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--fg-muted);
+}
+.chart-event-legend__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.chart-event-legend__badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-pill);
+  border: 1.25px solid;
+  background: var(--bg-elev);
 }
 
 /* ---- 5-Scenario Manager ---- */

@@ -55,9 +55,22 @@ async function loadPyodideScript(): Promise<void> {
   };
   if (scope.loadPyodide) return;
   if (typeof document === "undefined") {
-    if (!scope.importScripts) throw new Error("Python worker could not load its runtime");
-    scope.importScripts(`${PYODIDE_CDN}pyodide.js`);
-    return;
+    if (scope.importScripts) {
+      try {
+        scope.importScripts(`${PYODIDE_CDN}pyodide.js`);
+        if (scope.loadPyodide) return;
+      } catch {
+        // Module workers disallow importScripts(); fall through to ESM pyodide.mjs.
+      }
+    }
+    const mod = (await import(/* @vite-ignore */ `${PYODIDE_CDN}pyodide.mjs`)) as {
+      loadPyodide?: Window["loadPyodide"];
+    };
+    if (typeof mod.loadPyodide === "function") {
+      scope.loadPyodide = mod.loadPyodide;
+      return;
+    }
+    throw new Error("Python worker could not load its runtime");
   }
   await new Promise<void>((resolve, reject) => {
     const s = document.createElement("script");

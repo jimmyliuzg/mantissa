@@ -19,9 +19,16 @@ vi.mock("@engine", () => ({
 }));
 
 import { ConfirmButton } from "../src/components/confirm-button";
+import { MonteCarloFan } from "../src/components/monte-carlo-fan";
 import { PlanVerdict } from "../src/components/plan-verdict";
 import { hashForWorkspaceView, parseWorkspaceViewFromHash } from "../src/components/workspace-nav";
 import { setRememberPlan } from "../src/lib/drafts";
+import {
+  computeLifePhases,
+  extractChartTimelineEvents,
+  extractPlanMilestones,
+  groupMilestonesByYear,
+} from "../src/lib/milestones";
 import { createInitialWorkspace, createScenarioFromConfig } from "../src/lib/scenarios";
 import { ViewerBody, loadInitial } from "../src/pages/viewer";
 
@@ -350,5 +357,112 @@ describe("UI & flow revision improvements", () => {
     const moBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === "/mo")!;
     await act(async () => moBtn.click());
     expect(host.textContent).toContain("Monthly amount ($)");
+  });
+
+  it("merges same-year spouse milestones, filters cash windfalls by default, and renders timeline pins on MonteCarloFan", () => {
+    const coupleCfg = {
+      ...structuredClone(config),
+      spouse: {
+        name: "Faith",
+        birth_date: "1982-01-01",
+        retirement_date: "2047-01-01",
+        longevity_age: 92,
+      },
+      social_security: {
+        primary_benefit_at_67: 3200,
+        primary_claiming_age: 67,
+        spouse_benefit_at_67: 2800,
+        spouse_claiming_age: 67,
+      },
+      housing_events: [{ id: "h1", name: "Buy home", event_date: "2029-06-01", new_state: "WA" }],
+      windfalls: [{ id: "w1", name: "Annual tender", date: "2028-01-01", amount: 50_000 }],
+    };
+
+    const all = extractPlanMilestones(coupleCfg);
+    const life = all.filter((m) => m.tier === "life");
+    expect(life.some((m) => m.label === "Alex & Faith retire" && m.year === 2047)).toBe(true);
+    expect(life.some((m) => m.label === "Buy home" && m.detail === "Relocate to WA")).toBe(true);
+    expect(life.some((m) => m.kind === "windfall")).toBe(false);
+    expect(all.some((m) => m.kind === "windfall" && m.tier === "cashflow")).toBe(true);
+
+    const groups = groupMilestonesByYear(coupleCfg, life);
+    expect(groups.find((g) => g.year === 2047)?.primaryAge).toBe(65);
+
+    const chartEvents = extractChartTimelineEvents(coupleCfg);
+    const rows = [
+      { ...mockResult.cashFlow[0]!, year: 2027, primaryAge: 45 },
+      { ...mockResult.cashFlow[0]!, year: 2029, primaryAge: 47 },
+      { ...mockResult.cashFlow[0]!, year: 2047, primaryAge: 65 },
+    ];
+    act(() =>
+      render(
+        h(MonteCarloFan, {
+          percentiles: mockResult.mc.percentiles,
+          cashFlow: rows,
+          medianFinal: 1_900_000,
+          retirementYear: 2047,
+          events: chartEvents,
+        }),
+        host,
+      ),
+    );
+    expect(host.querySelectorAll(".chart-event-pin").length).toBeGreaterThanOrEqual(2);
+    expect(host.textContent).toContain("Home change");
+    expect(host.textContent).toContain("Retirement");
+  });
+
+  it("computes proportional life phases and renders the 3-tier Summary & Household layout", async () => {
+    const fireCfg = {
+      ...structuredClone(config),
+      start_year: 2027,
+      legacy_goal: 2_000_000,
+      primary: {
+        name: "Alex",
+        birth_date: "1996-01-01",
+        retirement_date: "2033-01-01",
+        longevity_age: 90,
+        coverage_type: "auto",
+      },
+    };
+    const phases = computeLifePhases(fireCfg);
+    expect(phases.map((p) => p.id)).toEqual(["working", "bridge", "active", "medicare", "rmd"]);
+    expect(phases.reduce((sum, p) => sum + p.years, 0)).toBe(2086 - 2027);
+
+    await act(async () => {
+      render(
+        h(ViewerBody, {
+          initial: {
+            kind: "snapshot",
+            config: fireCfg,
+            sims: 1000,
+            seed: 42,
+            result: mockResult,
+            initialView: "plan-summary",
+          },
+        }),
+        host,
+      );
+    });
+
+    // Tier 1: Snapshot Hero KPIs + collapsed settings drawer
+    expect(host.querySelector(".summary-hero")).toBeTruthy();
+    expect(host.textContent).toContain("Starting net worth");
+    expect(host.textContent).toContain("Time to retirement");
+    expect(host.textContent).toContain("6 yrs");
+    expect(host.textContent).toContain("53 yrs");
+    expect(host.textContent).toContain("$2.00M");
+    const drawers = [...host.querySelectorAll<HTMLDetailsElement>("details.summary-edit-drawer")];
+    expect(drawers.length).toBeGreaterThanOrEqual(2);
+    expect(drawers.every((d) => !d.open)).toBe(true);
+    expect(host.querySelector("#config-name")).toBeTruthy();
+
+    // Tier 2: People-first member card
+    expect(host.querySelector(".member-card")).toBeTruthy();
+    expect(host.textContent).toContain("Age 31 → Retires at 37 (2033) → Plan to 90");
+    expect(host.textContent).toContain("Age 75 (2071)");
+
+    // Tier 3: Proportional Life Phases ribbon + vertical timeline rail
+    expect(host.querySelectorAll(".life-phases__seg")).toHaveLength(5);
+    expect(host.querySelector(".journey-timeline--rail")).toBeTruthy();
   });
 });

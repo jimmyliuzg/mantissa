@@ -2,6 +2,7 @@ import type { CashFlowRow, McPercentilePoint, McResult } from "@engine";
 import { useState } from "preact/hooks";
 import { nearestIndex, useElementWidth, xTickIndices } from "../lib/chart-utils";
 import { fmtMoney } from "../lib/format";
+import { MILESTONE_VISUALS, type MilestoneKind, type PlanMilestone } from "../lib/milestones";
 import { ChartTooltip } from "./chart-tooltip";
 
 interface MonteCarloFanProps {
@@ -13,10 +14,11 @@ interface MonteCarloFanProps {
   legacyGoal?: number;
   baselinePercentiles?: McPercentilePoint[];
   mcPending?: boolean;
+  events?: PlanMilestone[];
 }
 
-const H = 264;
-const M = { top: 20, right: 16, bottom: 28, left: 60 };
+const H = 286;
+const M = { top: 36, right: 16, bottom: 28, left: 60 };
 
 /**
  * Fan chart: p10/p25/p50/p75/p90 net-worth bands across the horizon
@@ -32,6 +34,7 @@ export function MonteCarloFan({
   legacyGoal,
   baselinePercentiles = [],
   mcPending = false,
+  events = [],
 }: MonteCarloFanProps) {
   const [wrapRef, width] = useElementWidth<HTMLDivElement>(880);
   const [cursor, setCursor] = useState<number | null>(null);
@@ -96,6 +99,48 @@ export function MonteCarloFan({
   const retirementIndex =
     retirementYear !== undefined ? cashFlow.findIndex((r) => r.year === retirementYear) : -1;
 
+  // Map life events to cashFlow indices, grouped by year with gentle vertical stagger to avoid icon overlap.
+  const yearToIndex = new Map<number, number>();
+  cashFlow.forEach((row, i) => yearToIndex.set(row.year, i));
+
+  const eventsByIndex = new Map<number, PlanMilestone[]>();
+  for (const ev of events) {
+    const idxMatch = yearToIndex.get(ev.year);
+    if (idxMatch === undefined) continue;
+    const list = eventsByIndex.get(idxMatch);
+    if (list) list.push(ev);
+    else eventsByIndex.set(idxMatch, [ev]);
+  }
+
+  const eventMarkers: Array<{
+    index: number;
+    x: number;
+    cy: number;
+    primary: PlanMilestone;
+    all: PlanMilestone[];
+  }> = [];
+  let prevX = -999;
+  let prevLane = 0;
+  for (const [index, list] of [...eventsByIndex.entries()].sort((a, b) => a[0] - b[0])) {
+    const sorted = [...list].sort((a, b) => b.priority - a.priority);
+    const primary = sorted[0];
+    if (!primary) continue;
+    const x = xAt(index);
+    const tooClose = x - prevX < 22;
+    const lane = tooClose ? (prevLane === 0 ? 1 : 0) : 0;
+    const cy = lane === 0 ? 13 : 25;
+    eventMarkers.push({ index, x, cy, primary, all: sorted });
+    prevX = x;
+    prevLane = lane;
+  }
+
+  const presentEventKinds: MilestoneKind[] = [];
+  for (const m of eventMarkers) {
+    for (const ev of m.all) {
+      if (!presentEventKinds.includes(ev.kind)) presentEventKinds.push(ev.kind);
+    }
+  }
+
   const yTicks = [lo, lo + (hi - lo) / 2, hi];
   const xTicks = xTickIndices(cashFlow.length, innerW);
 
@@ -103,6 +148,7 @@ export function MonteCarloFan({
   const cur = idx !== null ? cashFlow[idx] : undefined;
   const curPct = idx !== null ? activePercentiles[idx] : undefined;
   const curBase = idx !== null ? baselinePercentiles[idx] : undefined;
+  const curEvents = idx !== null ? (eventsByIndex.get(idx) ?? []) : [];
 
   function onPointerMove(e: PointerEvent) {
     const rect = (e.currentTarget as SVGElement).getBoundingClientRect();
@@ -158,7 +204,7 @@ export function MonteCarloFan({
           ))}
         </g>
 
-        {retirementIndex >= 0 && (
+        {retirementIndex >= 0 && eventMarkers.length === 0 && (
           <g>
             <line
               x1={xAt(retirementIndex)}
@@ -178,6 +224,68 @@ export function MonteCarloFan({
             >
               Retirement
             </text>
+          </g>
+        )}
+
+        {/* Timeline life-event pins (retirement, home change, job change, Medicare, SS, RMDs) */}
+        {eventMarkers.length > 0 && (
+          <g class="chart-events">
+            {eventMarkers.map((marker) => {
+              const vis = MILESTONE_VISUALS[marker.primary.kind];
+              const isSelected = idx === marker.index;
+              const titleText = `${marker.primary.year}: ${marker.all.map((e) => e.label).join(" · ")}`;
+              return (
+                <g
+                  key={marker.index}
+                  class={`chart-event-pin ${isSelected ? "chart-event-pin--active" : ""}`}
+                  style={{ cursor: "pointer" }}
+                  onPointerEnter={() => setCursor(marker.index)}
+                  onPointerDown={() => setCursor(marker.index)}
+                >
+                  <title>{titleText}</title>
+                  <line
+                    x1={marker.x}
+                    x2={marker.x}
+                    y1={marker.cy + 9}
+                    y2={H - M.bottom}
+                    stroke={vis.color}
+                    stroke-dasharray={marker.primary.kind === "retire" ? "4 3" : "2 3"}
+                    stroke-opacity={
+                      isSelected ? 0.85 : marker.primary.kind === "retire" ? 0.5 : 0.28
+                    }
+                    stroke-width={isSelected ? 1.5 : 1}
+                  />
+                  <circle
+                    cx={marker.x}
+                    cy={marker.cy}
+                    r={9}
+                    fill="var(--bg-elev)"
+                    stroke={vis.color}
+                    stroke-width={isSelected ? 2 : 1.4}
+                  />
+                  <g
+                    transform={`translate(${marker.x - 6}, ${marker.cy - 6}) scale(0.75)`}
+                    stroke={vis.color}
+                    fill="none"
+                    stroke-width="1.8"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  >
+                    <path d={vis.iconPath} />
+                  </g>
+                  {marker.all.length > 1 && (
+                    <circle
+                      cx={marker.x + 7}
+                      cy={marker.cy - 6}
+                      r={3}
+                      fill={vis.color}
+                      stroke="var(--bg-elev)"
+                      stroke-width="1"
+                    />
+                  )}
+                </g>
+              );
+            })}
           </g>
         )}
 
@@ -282,6 +390,38 @@ export function MonteCarloFan({
         </g>
       </svg>
 
+      {presentEventKinds.length > 0 && (
+        <div class="chart-event-legend" aria-label="Timeline event icons">
+          {presentEventKinds.map((kind) => {
+            const vis = MILESTONE_VISUALS[kind];
+            return (
+              <span key={kind} class="chart-event-legend__item">
+                <span
+                  class="chart-event-legend__badge"
+                  style={{ borderColor: vis.color, color: vis.color }}
+                  aria-hidden="true"
+                >
+                  <svg
+                    viewBox="0 0 16 16"
+                    width="11"
+                    height="11"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d={vis.iconPath} />
+                  </svg>
+                </span>
+                {vis.shortLabel}
+              </span>
+            );
+          })}
+        </div>
+      )}
+
       {mcPending && <p class="muted small">Computing Monte Carlo range…</p>}
 
       {cur && idx !== null && (
@@ -290,6 +430,11 @@ export function MonteCarloFan({
           chartWidth={width}
           title={`${cur.year} · age ${cur.primaryAge}`}
           rows={[
+            ...curEvents.map((ev) => ({
+              label: MILESTONE_VISUALS[ev.kind].shortLabel,
+              value: ev.detail ? `${ev.label} (${ev.detail})` : ev.label,
+              color: MILESTONE_VISUALS[ev.kind].color,
+            })),
             ...(curPct
               ? [
                   { label: "P90 net worth", value: fmtMoney(curPct.p90) },
